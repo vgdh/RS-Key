@@ -60,7 +60,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: release-on-sync-${{ github.event.workflow_run.head_sha || inputs.sha || inputs.tag || github.ref }}
+  group: release-on-sync-${{ github.event.workflow_run.head_branch || inputs.tag || inputs.sha || github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -81,14 +81,13 @@ jobs:
       INPUT_SHA: ${{ inputs.sha }}
       INPUT_RUN: ${{ inputs.run_id }}
       FORCE: ${{ inputs.force }}
-      EVENT_SHA: ${{ github.event.workflow_run.head_sha }}
       EVENT_RUN: ${{ github.event.workflow_run.id }}
     steps:
       - name: resolve the commit and the ci run
         id: target
         run: |
-          sha="${INPUT_SHA:-$EVENT_SHA}"
           run="${INPUT_RUN:-$EVENT_RUN}"
+          sha="$INPUT_SHA"
 
           # Manual tag path: resolve the tag to the commit it points at. Same
           # controls as upstream's release gate — an annotated tag points at a tag
@@ -106,6 +105,22 @@ jobs:
               *) echo "refusing: $INPUT_TAG ($sha) is not on main (compare: $status)" >&2; exit 1 ;;
             esac
             echo "$INPUT_TAG -> $sha (on main)"
+          fi
+
+          # The commit comes from the run object, not from
+          # `workflow_run.head_sha`: that field is the head of the default branch
+          # when THIS workflow started, so a push that landed while ci was
+          # running makes it name a newer commit, and the release would be
+          # labelled with a version the artifacts were not built from.
+          if [ -z "$sha" ] && [ -n "$run" ]; then
+            meta=$(gh api "repos/$REPO/actions/runs/$run")
+            sha=$(printf '%s' "$meta" | jq -r '.head_sha')
+            branch=$(printf '%s' "$meta" | jq -r '.head_branch')
+            echo "ci run $run built $sha on $branch"
+            if [ "$branch" != main ]; then
+              echo "refusing: ci run $run is for branch $branch, not main" >&2
+              exit 1
+            fi
           fi
 
           if [ -z "$sha" ]; then
