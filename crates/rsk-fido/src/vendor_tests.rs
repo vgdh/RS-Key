@@ -2,6 +2,48 @@
 // Copyright (C) 2026 RS-Key contributors
 
 use super::*;
+
+#[path = "vendor_channel_tests.rs"]
+mod channel;
+
+#[path = "vendor_att_state_tests.rs"]
+mod att_state;
+
+#[test]
+fn unknown_nested_vendor_fields_preserve_the_following_command_and_target() {
+    let mut buffer = [0; 64];
+    let mut e = minicbor::Encoder::new(minicbor::encode::write::Cursor::new(&mut buffer[..]));
+    e.map(3)
+        .unwrap()
+        .u8(99)
+        .unwrap()
+        .array(2)
+        .unwrap()
+        .map(0)
+        .unwrap()
+        .null()
+        .unwrap();
+    e.u8(1)
+        .unwrap()
+        .u64(VENDOR_CONFIG_READ)
+        .unwrap()
+        .u8(2)
+        .unwrap()
+        .map(1)
+        .unwrap()
+        .u8(1)
+        .unwrap()
+        .u8(7)
+        .unwrap();
+    let n = e.writer().position();
+    let req = parse(&buffer[..n]).unwrap();
+    assert_eq!(req.subcommand, VENDOR_CONFIG_READ);
+    assert_eq!(req.target, 7);
+    assert!(matches!(
+        parse(&[0xa1, 0x18, 99, 0x82, 0xf6]),
+        Err(CtapError::InvalidCbor)
+    ));
+}
 use crate::seed::{ensure_seed, load_keydev};
 use crate::{AlwaysConfirm, FidoState, Presence, UserPresence};
 use rsk_crypto::Device;
@@ -45,6 +87,7 @@ fn dev() -> Device<'static> {
         serial_hash: &[0xAB; 32],
         serial_id: &[1, 2, 3, 4, 5, 6, 7, 8],
         otp_key: None,
+        latched: false,
     }
 }
 
@@ -55,8 +98,8 @@ struct Host {
     aad: [u8; 65],
 }
 
-fn call(
-    fs: &mut Fs<RamStorage>,
+fn call<S: Storage>(
+    fs: &mut Fs<S>,
     rng: &mut SeqRng,
     state: &mut FidoState,
     presence: &mut dyn UserPresence,
@@ -120,7 +163,7 @@ fn build_mse_coords(buf: &mut [u8], hx: &[u8], hy: &[u8]) -> usize {
 }
 
 /// Run the MSE handshake host-side and return the derived channel.
-fn handshake(fs: &mut Fs<RamStorage>, rng: &mut SeqRng, state: &mut FidoState) -> Host {
+fn handshake<S: Storage>(fs: &mut Fs<S>, rng: &mut SeqRng, state: &mut FidoState) -> Host {
     let host_scalar = [0x42u8; 32];
     let (hx, hy) = P256Key::from_scalar(&host_scalar).unwrap().public_xy();
     let mut req = [0u8; 200];
@@ -149,7 +192,7 @@ fn handshake(fs: &mut Fs<RamStorage>, rng: &mut SeqRng, state: &mut FidoState) -
     aad[1..33].copy_from_slice(&dx);
     aad[33..].copy_from_slice(&dy);
     let mut key = [0u8; 32];
-    hkdf_sha256(&[], &z, &aad, &mut key).unwrap();
+    hkdf_sha256(&[], z.expose(), &aad, &mut key).unwrap();
     Host { key, aad }
 }
 
@@ -241,7 +284,7 @@ fn handshake_pq(fs: &mut Fs<RamStorage>, rng: &mut SeqRng, state: &mut FidoState
     aad[33..].copy_from_slice(&dy);
 
     let mut ikm = [0u8; 64];
-    ikm[..32].copy_from_slice(&z);
+    ikm[..32].copy_from_slice(z.expose());
     ikm[32..].copy_from_slice(&ss);
     let mut info = [0u8; 65 + MLKEM768_CT_LEN];
     info[..65].copy_from_slice(&aad);
@@ -254,6 +297,24 @@ fn handshake_pq(fs: &mut Fs<RamStorage>, rng: &mut SeqRng, state: &mut FidoState
 fn one_byte_req(buf: &mut [u8], subcmd: u64) -> usize {
     let mut e = Encoder::new(Cursor::new(buf));
     e.map(1).unwrap().u8(1).unwrap().u64(subcmd).unwrap();
+    e.writer().position()
+}
+
+fn export_req(buf: &mut [u8], state: &FidoState) -> usize {
+    let Some(public) = state.mse_device_pub_for_test() else {
+        return one_byte_req(buf, VENDOR_BACKUP_EXPORT);
+    };
+    let mut e = Encoder::new(Cursor::new(buf));
+    e.map(2)
+        .unwrap()
+        .u8(1)
+        .unwrap()
+        .u64(VENDOR_BACKUP_EXPORT)
+        .unwrap()
+        .u8(5)
+        .unwrap()
+        .bytes(public)
+        .unwrap();
     e.writer().position()
 }
 
@@ -287,9 +348,10 @@ fn setup() -> (Fs<RamStorage>, SeqRng, FidoState) {
 #[test]
 fn fips_backup_export_refused() {
     let (mut fs, mut rng, mut st) = setup();
-    st.mse_active = true; // even over a live channel the seed is sealed in
-    let mut req = [0u8; 16];
-    let n = one_byte_req(&mut req, VENDOR_BACKUP_EXPORT);
+    // Even over a live channel the seed is sealed in.
+    st.establish_mse_for_test([0x5A; 32], [0x04; 65]);
+    let mut req = [0u8; 128];
+    let n = export_req(&mut req, &st);
     let mut out = [0u8; 64];
     assert_eq!(
         call(
@@ -354,8 +416,8 @@ fn att_import_state_clear_roundtrip() {
 
     // The stored key decrypts back to the imported scalar; STATE says so.
     assert_eq!(
-        crate::seed::load_att_key(&dev(), &mut fs).unwrap(),
-        org_scalar
+        crate::bare(crate::seed::load_att_key(&dev(), &mut fs).unwrap()),
+        crate::bare(&org_scalar)
     );
     let n = one_byte_req(&mut req, VENDOR_ATT_STATE);
     let r = call(
@@ -416,6 +478,74 @@ fn att_import_state_clear_roundtrip() {
     );
 }
 
+/// Build `n` fake DER SEQUENCEs of `body` bytes each, long-form length.
+fn fake_chain(n: usize, body: usize, out: &mut [u8]) -> usize {
+    let mut dst = 0;
+    for _ in 0..n {
+        out[dst] = 0x30;
+        out[dst + 1] = 0x82;
+        out[dst + 2..dst + 4].copy_from_slice(&(body as u16).to_be_bytes());
+        out[dst + 4..dst + 4 + body].fill(0x41);
+        dst += 4 + body;
+    }
+    dst
+}
+
+/// **Regression for the PIN-dependent chain cap.** `MAX_RAW_SUBPARA` is a scratch
+/// buffer for the pinUvAuth MAC, so its length check lived on the PIN branch only:
+/// a PIN-less device accepted chains a PIN-protected one refused `RequestTooLarge`,
+/// and a long enough one minted a makeCredential reply CTAPHID could not carry.
+/// `ATT_CHAIN_MAX` now folds that ceiling in, and `att_chain_pack` runs before
+/// either gate — so the answer no longer depends on how the caller authenticated.
+/// Both halves assert the SAME verdict on the SAME request; that is the point.
+#[test]
+fn oversized_chain_is_refused_the_same_with_and_without_a_pin() {
+    let mut chain = [0u8; 3600];
+    let clen = fake_chain(3, 1196, &mut chain);
+    assert!(
+        clen > crate::cert::ATT_CHAIN_MAX,
+        "the probe must exceed the cap"
+    );
+
+    for pin in [false, true] {
+        let (mut fs, mut rng, mut st) = setup();
+        let host = handshake(&mut fs, &mut rng, &mut st);
+        let blob = wrap32(&host, &[0x21u8; 32]);
+        if pin {
+            fs.put(EF_PIN, &[8, 4, 1]).unwrap();
+        }
+        let mut req = [0u8; 4096];
+        let n = att_import_req(&mut req, &blob, &chain[..clen]);
+        let mut out = [0u8; 128];
+        let r = call(
+            &mut fs,
+            &mut rng,
+            &mut st,
+            &mut AlwaysConfirm,
+            &req[..n],
+            &mut out,
+        );
+        assert_eq!(
+            r,
+            Err(CtapError::InvalidParameter),
+            "chain of {clen} B, pin={pin}: refused by att_chain_pack either way"
+        );
+    }
+}
+
+/// The cap is the tightest of three ceilings, so the worst-case makeCredential
+/// reply fits one CTAPHID message with room to spare. A build-time assert in
+/// `cert.rs` holds the invariant; this states the margin in one place a reader
+/// will find it.
+#[test]
+fn the_widest_credential_fits_one_ctaphid_message() {
+    let worst = crate::makecredential::MC_RESPONSE_SANS_CHAIN + crate::cert::ATT_CHAIN_MAX;
+    assert!(
+        worst <= crate::consts::MAX_MSG_SIZE as usize,
+        "worst-case makeCredential {worst} B exceeds maxMsgSize"
+    );
+}
+
 #[test]
 fn att_import_without_pin_demands_the_named_confirmation() {
     // A PIN-less device waives `gate`'s PIN half, and MSE is ungated — so the whole
@@ -469,8 +599,8 @@ fn mse_then_export_roundtrips_seed() {
     let seed = load_keydev(&dev(), &mut fs).unwrap();
     let host = handshake(&mut fs, &mut rng, &mut st);
 
-    let mut req = [0u8; 32];
-    let n = one_byte_req(&mut req, VENDOR_BACKUP_EXPORT);
+    let mut req = [0u8; 128];
+    let n = export_req(&mut req, &st);
     let mut out = [0u8; 128];
     let r = call(
         &mut fs,
@@ -495,7 +625,7 @@ fn mse_then_export_roundtrips_seed() {
     let mut tag = [0u8; 16];
     tag.copy_from_slice(&blob[44..]);
     chacha20poly1305_decrypt(&host.key, &nonce, &host.aad, &mut buf, &tag).unwrap();
-    assert_eq!(buf, seed);
+    assert_eq!(crate::bare(&buf), crate::bare(&seed));
 }
 
 // Audit run-33: `MSE` and `BACKUP_EXPORT` are separate CTAPHID transactions, so a
@@ -504,19 +634,15 @@ fn mse_then_export_roundtrips_seed() {
 // export refuse rather than misaddress the seed.
 #[cfg(not(feature = "fips-profile"))]
 #[test]
-fn export_refused_after_another_channel_rekeys_the_mse() {
-    // A CTAPHID channel id is written by the sender into its own frame header, so
-    // an interloper forges the victim's CID rather than using its own — binding to
-    // `mse_cid` alone would compare the attacker's bytes against themselves. What
-    // holds is that the channel is one-shot: the re-key is refused and the channel
-    // dropped, so the export can never encrypt under the interloper's key.
+fn export_keeps_its_recipient_after_another_channel_attempts_mse() {
+    // The routing CID can be forged; the live channel must keep its key.
     for interloper_cid in [1u32, 2] {
         let (mut fs, mut rng, mut st) = setup();
 
         // The victim's tool runs its handshake on channel 1.
         st.channel = 1;
         let host = handshake(&mut fs, &mut rng, &mut st);
-        let victim_key = st.mse_key;
+        let victim_key = st.mse_key_for_test().expect("the handshake made a channel");
         assert_eq!(victim_key, host.key);
 
         // The interloper re-keys — on its own CID, or forging the victim's.
@@ -538,38 +664,85 @@ fn export_refused_after_another_channel_rekeys_the_mse() {
             Err(CtapError::NotAllowed),
             "a live channel must never be re-keyed (interloper cid {interloper_cid})"
         );
-        // Refused *and* dropped: neither party can spend it.
-        assert!(!st.mse_active);
-        assert_ne!(st.mse_key, victim_key);
-
-        // The victim's export, still on channel 1, now fails closed rather than
-        // encrypting the seed to whoever re-keyed.
+        assert!(st.mse_live());
+        assert_eq!(st.mse_key_for_test(), Some(victim_key));
         st.channel = 1;
-        let n = one_byte_req(&mut req, VENDOR_BACKUP_EXPORT);
-        assert_eq!(
-            call(
-                &mut fs,
-                &mut rng,
-                &mut st,
-                &mut AlwaysConfirm,
-                &req[..n],
-                &mut out
-            ),
-            Err(CtapError::NotAllowed)
-        );
+        let n = export_req(&mut req, &st);
+        let len = call(
+            &mut fs,
+            &mut rng,
+            &mut st,
+            &mut AlwaysConfirm,
+            &req[..n],
+            &mut out,
+        )
+        .unwrap();
+        let mut d = Decoder::new(&out[..len]);
+        assert_eq!(d.map().unwrap(), Some(1));
+        assert_eq!(d.u8().unwrap(), 1);
+        let blob = d.bytes().unwrap();
+        let mut plain: [u8; 32] = blob[12..44].try_into().unwrap();
+        chacha20poly1305_decrypt(
+            &host.key,
+            blob[..12].try_into().unwrap(),
+            &host.aad,
+            &mut plain,
+            blob[44..].try_into().unwrap(),
+        )
+        .unwrap();
     }
+}
+
+/// What `fips-profile` does with the subcommand the two cases above stopped carrying:
+/// export is refused outright, ahead of the ceremony -- and the channel is spent
+/// anyway. The refusal returns from `backup_export`'s first line, so it is `vendor`'s
+/// wrapper, not the handler, that keeps the one-shot promise here; moving the spend
+/// into the handlers would quietly except this profile from it.
+#[cfg(feature = "fips-profile")]
+#[test]
+fn fips_refuses_the_export_and_still_spends_the_channel() {
+    let (mut fs, mut rng, mut st) = setup();
+    handshake(&mut fs, &mut rng, &mut st);
+    assert!(st.mse_live());
+
+    let mut req = [0u8; 128];
+    let n = export_req(&mut req, &st);
+    let mut out = [0u8; 128];
+    assert_eq!(
+        call(
+            &mut fs,
+            &mut rng,
+            &mut st,
+            &mut AlwaysConfirm,
+            &req[..n],
+            &mut out
+        ),
+        Err(CtapError::NotAllowed),
+        "the profile seals the seed in"
+    );
+    assert!(
+        !st.mse_live(),
+        "a refused export must not leave the channel live"
+    );
+    assert_eq!(st.mse_key_for_test(), None);
 }
 
 #[test]
 fn a_gated_subcommand_spends_the_mse_channel() {
     // One handshake, one gated use: without this an interloper that squats the
     // channel after a legitimate consumer would inherit a live key.
+    //
+    // Carried on ATT_CLEAR, not BACKUP_EXPORT. The property is about `consumes_mse`,
+    // which lists five subcommands and does not care which — but `fips-profile`
+    // refuses export outright, ahead of the ceremony, so the declined-touch half below
+    // asserted a `OperationDenied` that profile never reaches. A carrier every profile
+    // actually runs is what makes the case mean the same thing on all of them.
     let (mut fs, mut rng, mut st) = setup();
     handshake(&mut fs, &mut rng, &mut st);
-    assert!(st.mse_active);
+    assert!(st.mse_live());
 
-    let mut req = [0u8; 32];
-    let n = one_byte_req(&mut req, VENDOR_BACKUP_EXPORT);
+    let mut req = [0u8; 128];
+    let n = one_byte_req(&mut req, VENDOR_ATT_CLEAR);
     let mut out = [0u8; 128];
     let _ = call(
         &mut fs,
@@ -579,13 +752,13 @@ fn a_gated_subcommand_spends_the_mse_channel() {
         &req[..n],
         &mut out,
     );
-    assert!(!st.mse_active, "the consumer must spend the channel");
-    assert_eq!(st.mse_key, [0u8; 32]);
+    assert!(!st.mse_live(), "the consumer must spend the channel");
+    assert_eq!(st.mse_key_for_test(), None);
 
     // A declined touch spends it too — a failed ceremony must not leave the
     // channel live for the next caller to pick up.
     handshake(&mut fs, &mut rng, &mut st);
-    assert!(st.mse_active);
+    assert!(st.mse_live());
     assert_eq!(
         call(
             &mut fs,
@@ -597,7 +770,38 @@ fn a_gated_subcommand_spends_the_mse_channel() {
         ),
         Err(CtapError::OperationDenied)
     );
-    assert!(!st.mse_active);
+    assert!(!st.mse_live());
+}
+
+/// A consumer on another channel is refused, and spends the channel anyway: its
+/// `cid` cannot tell a second process from the owner forging it, so a refusal that
+/// left the key live would hand the owner's next call to whoever squats it.
+#[test]
+fn a_consumer_on_another_channel_is_refused_and_spends_the_mse() {
+    let (mut fs, mut rng, mut st) = setup();
+    st.channel = 1;
+    handshake(&mut fs, &mut rng, &mut st);
+    assert!(st.mse_live());
+
+    let mut req = [0u8; 128];
+    let n = one_byte_req(&mut req, VENDOR_ATT_CLEAR);
+    let mut out = [0u8; 128];
+    for (channel, what) in [(2, "the other channel"), (1, "the owner, after")] {
+        st.channel = channel;
+        assert_eq!(
+            call(
+                &mut fs,
+                &mut rng,
+                &mut st,
+                &mut AlwaysConfirm,
+                &req[..n],
+                &mut out
+            ),
+            Err(CtapError::NotAllowed),
+            "{what}"
+        );
+        assert!(!st.mse_live(), "{what}");
+    }
 }
 
 // Off the fips profile only: fips refuses export outright (see `fips_backup_export_refused`).
@@ -611,8 +815,8 @@ fn mse_hybrid_then_export_roundtrips_seed() {
     let seed = load_keydev(&dev(), &mut fs).unwrap();
     let host = handshake_pq(&mut fs, &mut rng, &mut st);
 
-    let mut req = [0u8; 32];
-    let n = one_byte_req(&mut req, VENDOR_BACKUP_EXPORT);
+    let mut req = [0u8; 128];
+    let n = export_req(&mut req, &st);
     let mut out = [0u8; 128];
     let r = call(
         &mut fs,
@@ -636,7 +840,7 @@ fn mse_hybrid_then_export_roundtrips_seed() {
     let mut tag = [0u8; 16];
     tag.copy_from_slice(&blob[44..]);
     chacha20poly1305_decrypt(&host.key, &nonce, &host.aad, &mut buf, &tag).unwrap();
-    assert_eq!(buf, seed);
+    assert_eq!(crate::bare(&buf), crate::bare(&seed));
 }
 
 #[test]
@@ -670,7 +874,7 @@ fn mse_rejects_short_mlkem_ek() {
         &mut out,
     );
     assert_eq!(e, Err(CtapError::InvalidParameter));
-    assert!(!st.mse_active);
+    assert!(!st.mse_live());
 }
 
 #[test]
@@ -692,7 +896,7 @@ fn mse_rejects_unreduced_mlkem_ek() {
         &mut out,
     );
     assert_eq!(e, Err(CtapError::InvalidParameter));
-    assert!(!st.mse_active);
+    assert!(!st.mse_live());
 }
 
 #[test]
@@ -724,8 +928,11 @@ fn load_installs_seed_and_rebuilds_attestation() {
     )
     .unwrap();
 
-    assert_ne!(new_seed, old);
-    assert_eq!(load_keydev(&dev(), &mut fs), Some(new_seed));
+    assert_ne!(crate::bare(&new_seed), crate::bare(&old));
+    assert_eq!(
+        crate::bare(load_keydev(&dev(), &mut fs)),
+        Some(crate::bare(&new_seed))
+    );
     assert!(fs.has_data(EF_EE_DEV)); // attestation rebuilt over the new seed
 }
 
@@ -733,7 +940,7 @@ fn load_installs_seed_and_rebuilds_attestation() {
 fn export_refused_after_finalize() {
     let (mut fs, mut rng, mut st) = setup();
     let _ = handshake(&mut fs, &mut rng, &mut st);
-    let mut req = [0u8; 32];
+    let mut req = [0u8; 128];
     let mut out = [0u8; 128];
 
     let n = one_byte_req(&mut req, VENDOR_BACKUP_FINALIZE);
@@ -747,7 +954,7 @@ fn export_refused_after_finalize() {
     )
     .unwrap();
 
-    let n = one_byte_req(&mut req, VENDOR_BACKUP_EXPORT);
+    let n = export_req(&mut req, &st);
     let e = call(
         &mut fs,
         &mut rng,
@@ -766,8 +973,8 @@ fn export_refused_after_finalize() {
 fn export_refused_without_touch() {
     let (mut fs, mut rng, mut st) = setup();
     let _ = handshake(&mut fs, &mut rng, &mut st);
-    let mut req = [0u8; 32];
-    let n = one_byte_req(&mut req, VENDOR_BACKUP_EXPORT);
+    let mut req = [0u8; 128];
+    let n = export_req(&mut req, &st);
     let mut out = [0u8; 128];
     let e = call(
         &mut fs,
@@ -783,8 +990,8 @@ fn export_refused_without_touch() {
 #[test]
 fn export_without_mse_is_not_allowed() {
     let (mut fs, mut rng, mut st) = setup();
-    let mut req = [0u8; 32];
-    let n = one_byte_req(&mut req, VENDOR_BACKUP_EXPORT);
+    let mut req = [0u8; 128];
+    let n = export_req(&mut req, &st);
     let mut out = [0u8; 128];
     let e = call(
         &mut fs,
@@ -832,8 +1039,8 @@ fn export_with_pin_requires_token() {
     let (mut fs, mut rng, mut st) = setup();
     fs.put(EF_PIN, &[8, 4, 1]).unwrap(); // PIN present → token required
     let _ = handshake(&mut fs, &mut rng, &mut st);
-    let mut req = [0u8; 32];
-    let n = one_byte_req(&mut req, VENDOR_BACKUP_EXPORT);
+    let mut req = [0u8; 128];
+    let n = export_req(&mut req, &st);
     let mut out = [0u8; 128];
     let e = call(
         &mut fs,
@@ -851,7 +1058,39 @@ fn backup_state_reports_flags() {
     let (mut fs, mut rng, mut st) = setup();
     assert_eq!(
         state_flags(&mut fs, &mut rng, &mut st),
-        (false, true, false, false) // not sealed, has seed, not locked, not unlocked
+        // not sealed, has seed, not locked, not unlocked, no refused re-arm
+        (false, true, false, false, false)
+    );
+}
+
+/// A refused at-rest re-arm leaves by a door other than the wipe's own answer.
+/// `authenticatorReset` re-arms best-effort and reports success whatever the medium
+/// said — a non-zero status there would teach a host to call a working reset failed
+/// — so the only place it can surface is this ungated status map.
+#[test]
+fn backup_state_reports_a_refused_re_arm_out_of_band() {
+    let (backend, medium) = rsk_fs::storage::faults::RemoveStuck::new();
+    let mut fs = Fs::new(backend);
+    let mut rng = SeqRng(1);
+    ensure_seed(&dev(), &mut fs, &mut rng).unwrap();
+    let mut st = FidoState::new();
+    fs.put(rsk_fs::EF_HARDENED, &[1]).unwrap();
+    assert!(
+        !state_flags(&mut fs, &mut rng, &mut st).4,
+        "control: a latched marker is the steady state of every provisioned key, so \
+         it must not read as a fault"
+    );
+
+    // The persistent arm: the wipe sites' retry cannot recover it, and their answer
+    // is discarded, so without this key the host is told nothing at all.
+    medium.refuse(Some(rsk_fs::EF_HARDENED));
+    assert!(
+        rsk_fs::request_rescrub(&mut fs).is_err(),
+        "fixture: the medium refused the re-arm"
+    );
+    assert!(
+        state_flags(&mut fs, &mut rng, &mut st).4,
+        "the refusal never reached the host"
     );
 }
 
@@ -873,24 +1112,28 @@ fn backup_status_mirrors_the_host_flags() {
 
 // ---- soft-lock ----
 
-/// Read BACKUP_STATE and return `(sealed, has_seed, locked, unlocked)`.
-fn state_flags(
-    fs: &mut Fs<RamStorage>,
+/// Read BACKUP_STATE and return `(sealed, has_seed, locked, unlocked,
+/// rescrub_refused)`. Generic over the backend so the faulting media can drive it.
+fn state_flags<S: Storage>(
+    fs: &mut Fs<S>,
     rng: &mut SeqRng,
     st: &mut FidoState,
-) -> (bool, bool, bool, bool) {
+) -> (bool, bool, bool, bool, bool) {
     let mut req = [0u8; 16];
     let n = one_byte_req(&mut req, VENDOR_BACKUP_STATE);
     let mut out = [0u8; 64];
     let r = call(fs, rng, st, &mut AlwaysConfirm, &req[..n], &mut out).unwrap();
     let mut d = Decoder::new(&out[..r]);
-    assert_eq!(d.map().unwrap(), Some(4));
-    let mut flags = [false; 4];
-    for f in flags.iter_mut() {
-        d.u8().unwrap();
+    assert_eq!(d.map().unwrap(), Some(5));
+    let mut flags = [false; 5];
+    // The key numbers, not just the arity: read positionally, a map keyed 2..=6
+    // decodes as if it were 1..=5, so every assertion below still passes while the
+    // wire has moved under the host. Key 5 is the whole of `rescrub_refused`.
+    for (key, f) in (1u8..).zip(flags.iter_mut()) {
+        assert_eq!(d.u8().unwrap(), key, "BACKUP_STATE key {key}");
         *f = d.bool().unwrap();
     }
-    (flags[0], flags[1], flags[2], flags[3])
+    (flags[0], flags[1], flags[2], flags[3], flags[4])
 }
 
 /// Host side of the channel: wrap 32 bytes as nonce ‖ ct ‖ tag.
@@ -1021,7 +1264,7 @@ fn locked_setup() -> (Fs<RamStorage>, SeqRng, FidoState, Host, [u8; 32]) {
     // AUT_ENABLE spends the channel (it is one-shot), so hand callers a fresh one
     // — every one of them goes on to run another gated subcommand.
     let host = handshake(&mut fs, &mut rng, &mut st);
-    (fs, rng, st, host, seed)
+    (fs, rng, st, host, *seed.expose())
 }
 
 #[test]
@@ -1031,10 +1274,10 @@ fn lock_enable_wraps_seed_and_drops_plain() {
     assert_eq!(fs.size(EF_KEY_DEV_ENC.get()), Some(LOCK_BLOB_LEN));
     // No RAM copy after enable — operations are locked out immediately.
     assert!(st.keydev_dec.is_none());
-    assert_eq!(load_keydev(&dev(), &mut fs), None);
+    assert!((load_keydev(&dev(), &mut fs)).is_none());
     assert_eq!(
         state_flags(&mut fs, &mut rng, &mut st),
-        (false, false, true, false)
+        (false, false, true, false, false)
     );
 }
 
@@ -1042,7 +1285,10 @@ fn lock_enable_wraps_seed_and_drops_plain() {
 fn unlock_restores_operations_for_the_session() {
     let (mut fs, mut rng, mut st, host, seed) = locked_setup();
     run_unlock(&mut fs, &mut rng, &mut st, &LOCK_KEY, &host, 0x22).unwrap();
-    assert_eq!(st.keydev_dec, Some(seed));
+    assert_eq!(
+        crate::bare(st.keydev_dec.as_ref()),
+        Some(crate::bare(&seed))
+    );
     // The op-level loader sees the RAM copy; flash stays wrapped.
     let mut presence = AlwaysConfirm;
     let mut ctx = Ctx {
@@ -1053,11 +1299,11 @@ fn unlock_restores_operations_for_the_session() {
         now_ms: 0,
         presence: &mut presence,
     };
-    assert_eq!(ctx.load_keydev(), Some(seed));
+    assert_eq!(crate::bare(ctx.load_keydev()), Some(crate::bare(&seed)));
     assert!(!fs.has_data(EF_KEY_DEV.get()));
     assert_eq!(
         state_flags(&mut fs, &mut rng, &mut st),
-        (false, false, true, true)
+        (false, false, true, true, false)
     );
 }
 
@@ -1086,10 +1332,13 @@ fn disable_restores_plain_seed() {
     run_config(&mut fs, &mut rng, &mut st, &mut AlwaysConfirm, &req[..n]).unwrap();
     assert!(!fs.has_data(EF_KEY_DEV_ENC.get()));
     assert!(st.keydev_dec.is_none()); // no stale RAM copy
-    assert_eq!(load_keydev(&dev(), &mut fs), Some(seed));
+    assert_eq!(
+        crate::bare(load_keydev(&dev(), &mut fs)),
+        Some(crate::bare(&seed))
+    );
     assert_eq!(
         state_flags(&mut fs, &mut rng, &mut st),
-        (false, true, false, false)
+        (false, true, false, false, false)
     );
 }
 
@@ -1175,8 +1424,8 @@ fn backup_export_serves_the_unlocked_ram_copy() {
     run_unlock(&mut fs, &mut rng, &mut st, &LOCK_KEY, &host, 0x26).unwrap();
     // UNLOCK spent that channel; the export needs its own.
     let host = handshake(&mut fs, &mut rng, &mut st);
-    let mut req = [0u8; 32];
-    let n = one_byte_req(&mut req, VENDOR_BACKUP_EXPORT);
+    let mut req = [0u8; 128];
+    let n = export_req(&mut req, &st);
     let mut out = [0u8; 128];
     let r = call(
         &mut fs,
@@ -1216,7 +1465,7 @@ fn reset_clears_the_lock_and_regenerates() {
     crate::reset::reset(&mut ctx).unwrap();
     assert!(!fs.has_data(EF_KEY_DEV_ENC.get()));
     let new_seed = load_keydev(&dev(), &mut fs).unwrap();
-    assert_ne!(new_seed, old_seed); // fresh identity — the recovery path
+    assert_ne!(crate::bare(&new_seed), crate::bare(&old_seed)); // fresh identity — the recovery path
 }
 
 #[test]
@@ -1225,13 +1474,16 @@ fn ensure_seed_does_not_regenerate_under_lock() {
     ensure_seed(&dev(), &mut fs, &mut rng).unwrap();
     assert!(!fs.has_data(EF_KEY_DEV.get())); // boot on a locked device: no regen
     run_unlock(&mut fs, &mut rng, &mut st, &LOCK_KEY, &host, 0x27).unwrap();
-    assert_eq!(st.keydev_dec, Some(seed)); // blob untouched, same seed
+    assert_eq!(
+        crate::bare(st.keydev_dec.as_ref()),
+        Some(crate::bare(&seed))
+    ); // blob untouched, same seed
 }
 
 // ---- CONFIG_WRITE (0x0C): device config over the FIDO vendor channel ----
 
 /// A small, opaque device-config TLV. READ CONFIG echoes it (minus any config-lock
-/// tag) and then appends the unset CONFIG_LOCK, so its bytes appear in the body of
+/// tag) and then appends the CONFIG_LOCK byte, so its bytes appear in the body of
 /// the DeviceInfo TLV — see [`dev_conf_readback`] / [`dev_conf_contains`].
 const DEV_CONF_BLOB: &[u8] = &[0x03, 0x02, 0x02, 0x00];
 
@@ -1286,13 +1538,13 @@ fn config_write_req(target: u64, blob: &[u8], authed: bool, buf: &mut [u8]) -> u
 fn dev_conf_readback(fs: &mut Fs<RamStorage>) -> std::vec::Vec<u8> {
     let mut out = [0u8; 128];
     let mut res = rsk_sdk::ResBuf::new(&mut out);
-    rsk_mgmt::config_tlv(&[0u8; 4], fs, &mut res);
+    rsk_devconf::config_tlv(&[0u8; 4], fs, &mut res);
     res.as_slice().to_vec()
 }
 
 /// Whether the READ CONFIG TLV carries `blob` anywhere in its body. The persisted
-/// blob is no longer the TLV suffix — READ CONFIG now always reports CONFIG_LOCK
-/// unset after it (audit run-30) — so match a window, not the tail.
+/// blob is no longer the TLV suffix — READ CONFIG always reports CONFIG_LOCK after
+/// it (audit run-30) — so match a window, not the tail.
 fn dev_conf_contains(fs: &mut Fs<RamStorage>, blob: &[u8]) -> bool {
     dev_conf_readback(fs).windows(blob.len()).any(|w| w == blob)
 }
@@ -1338,6 +1590,34 @@ fn config_write_requires_touch() {
         Err(CtapError::OperationDenied)
     );
     assert!(!dev_conf_contains(&mut fs, DEV_CONF_BLOB)); // declined → nothing persisted
+}
+
+/// Under `strict-config` the write's own touch covers a lock it arms: one ask.
+#[cfg(feature = "strict-config")]
+#[test]
+fn a_strict_lock_write_asks_for_one_touch() {
+    let (mut fs, mut rng, mut st) = setup();
+    let mut set = std::vec![0x0A, 0x10];
+    set.extend_from_slice(&[0xA5; 16]);
+    let mut req = [0u8; 96];
+    let n = config_write_req(CONFIG_TARGET_DEV_CONF, &set, false, &mut req);
+    let mut out = [0u8; 16];
+    let mut presence = CountingPresence { calls: 0 };
+    assert_eq!(
+        call(
+            &mut fs,
+            &mut rng,
+            &mut st,
+            &mut presence,
+            &req[..n],
+            &mut out
+        ),
+        Ok(0)
+    );
+    assert_eq!(
+        presence.calls, 1,
+        "a strict lock write asked for a second touch"
+    );
 }
 
 #[test]
@@ -1425,6 +1705,61 @@ fn config_write_default_ungated_persists_without_touch_or_token() {
     assert!(dev_conf_contains(&mut fs, DEV_CONF_BLOB));
 }
 
+/// Over the vendor channel a locked configuration answers `NOT_ALLOWED` without its
+/// code and `OPERATION_DENIED` with another. The idempotent-replay check runs first,
+/// and a write the lock refuses must not pass it as "nothing to do". A lock set
+/// where none is takes a touch, and only that write asks for one.
+#[cfg(not(feature = "strict-config"))]
+#[test]
+fn config_write_honours_the_configuration_lock() {
+    let (mut fs, mut rng, mut st) = setup();
+    let touch = core::cell::Cell::new(false);
+    let mut write = |fs: &mut Fs<RamStorage>, blob: &[u8]| {
+        let mut req = [0u8; 96];
+        let n = config_write_req(CONFIG_TARGET_DEV_CONF, blob, false, &mut req);
+        let mut out = [0u8; 16];
+        let presence: &mut dyn UserPresence = if touch.get() {
+            &mut AlwaysConfirm
+        } else {
+            &mut Decline
+        };
+        call(fs, &mut rng, &mut st, presence, &req[..n], &mut out)
+    };
+    let code = [0xA5; 16];
+    let unlock = |code: &[u8; 16], fields: &[u8]| {
+        let mut blob = std::vec![0x0B, 0x10];
+        blob.extend_from_slice(code);
+        blob.extend_from_slice(fields);
+        blob
+    };
+    assert_eq!(write(&mut fs, DEV_CONF_BLOB), Ok(0));
+    let mut set = std::vec![0x0A, 0x10];
+    set.extend_from_slice(&code);
+    assert_eq!(write(&mut fs, &set), Err(CtapError::OperationDenied));
+    assert!(
+        fs.read(rsk_devconf::raw::EF_DEV_LOCK, &mut [0u8; 64])
+            .is_none(),
+        "a declined touch set the lock"
+    );
+    touch.set(true);
+    assert_eq!(write(&mut fs, &set), Ok(0));
+    touch.set(false);
+
+    // The stored config again: a replay, which only the lock may refuse.
+    assert_eq!(write(&mut fs, DEV_CONF_BLOB), Err(CtapError::NotAllowed));
+    let fido_u2f = [0x03, 0x02, 0x02, 0x02];
+    assert_eq!(
+        write(&mut fs, &unlock(&[0x5A; 16], &fido_u2f)),
+        Err(CtapError::OperationDenied)
+    );
+    assert!(
+        dev_conf_contains(&mut fs, DEV_CONF_BLOB),
+        "a refused write landed"
+    );
+    assert_eq!(write(&mut fs, &unlock(&code, &fido_u2f)), Ok(0));
+    assert!(dev_conf_contains(&mut fs, &fido_u2f));
+}
+
 #[test]
 fn config_write_with_pin_and_token_succeeds() {
     let (mut fs, mut rng, mut st) = setup();
@@ -1452,11 +1787,11 @@ fn config_write_persists_phy_over_fido() {
     let (mut fs, mut rng, mut st) = setup();
     // A phy record setting the touch-wait timeout (tag 0x08) — the same record
     // the CCID rescue WRITE 0x1C persists.
-    let phy = rsk_rescue::phy::PhyData {
+    let phy = rsk_phy::PhyData {
         presence_timeout: Some(45),
         ..Default::default()
     };
-    let mut blob = [0u8; rsk_rescue::phy::PHY_MAX_SIZE];
+    let mut blob = [0u8; rsk_phy::PHY_MAX_SIZE];
     let blen = phy.serialize(&mut blob).unwrap();
     let mut req = [0u8; 128];
     let n = config_write_req(CONFIG_TARGET_PHY, &blob[..blen], false, &mut req);
@@ -1473,10 +1808,7 @@ fn config_write_persists_phy_over_fido() {
         Ok(0)
     );
     // The FIDO write lands in EF_PHY; boot / the CCID rescue READ path sees it.
-    assert_eq!(
-        rsk_rescue::phy::load(&mut fs).unwrap().presence_timeout,
-        Some(45)
-    );
+    assert_eq!(rsk_phy::load(&mut fs).unwrap().presence_timeout, Some(45));
 }
 
 /// Build a `VENDOR_CONFIG_READ` request `{1: subcmd, 2: {1: target}}` (ungated).
@@ -1499,11 +1831,11 @@ fn config_read_req(target: u64, buf: &mut [u8]) -> usize {
 fn config_read_returns_the_phy_record_ungated() {
     let (mut fs, mut rng, mut st) = setup();
     // Seed a phy record through the write path.
-    let phy = rsk_rescue::phy::PhyData {
+    let phy = rsk_phy::PhyData {
         presence_timeout: Some(30),
         ..Default::default()
     };
-    let mut blob = [0u8; rsk_rescue::phy::PHY_MAX_SIZE];
+    let mut blob = [0u8; rsk_phy::PHY_MAX_SIZE];
     let blen = phy.serialize(&mut blob).unwrap();
     let mut wreq = [0u8; 128];
     let wn = config_write_req(CONFIG_TARGET_PHY, &blob[..blen], false, &mut wreq);
@@ -1539,10 +1871,7 @@ fn config_read_returns_the_phy_record_ungated() {
     assert_eq!(d.map().unwrap(), Some(2));
     assert_eq!(d.u8().unwrap(), 1);
     let got = d.bytes().unwrap();
-    assert_eq!(
-        rsk_rescue::phy::PhyData::parse(got).presence_timeout,
-        Some(30)
-    );
+    assert_eq!(rsk_phy::PhyData::parse(got).presence_timeout, Some(30));
     assert_eq!(d.u8().unwrap(), 2);
     assert_eq!(d.map().unwrap(), Some(0));
 }
@@ -1568,8 +1897,8 @@ fn config_write_read_led_block_over_fido() {
     )
     .unwrap();
 
-    // Read the block back (ungated). Live-apply of the atomics is a firmware
-    // handler concern (reload after 0x41) — exercised on-device, not here.
+    // Read the block back (ungated). Live-apply of the atomics is the transport's,
+    // after the write that marks it — rsk-device's LED-write tests.
     let mut rreq = [0u8; 32];
     let rn = config_read_req(CONFIG_TARGET_LED, &mut rreq);
     let mut rout = [0u8; 64];
@@ -1659,7 +1988,7 @@ fn audit_config_req(target: u64, buf: &mut [u8]) -> usize {
 #[test]
 fn audit_config_rejects_unknown_target() {
     let (mut fs, mut rng, mut st) = setup(); // no PIN → pin_gate is a no-op
-    let mut req = [0u8; 32];
+    let mut req = [0u8; 128];
     // 0/1/2 are the only defined ops; a 3 must not silently alias to enable.
     let n = audit_config_req(3, &mut req);
     let mut out = [0u8; 32];
@@ -1682,7 +2011,7 @@ fn audit_config_rejects_unknown_target() {
 /// export: `(start, seq_next, head)`. An eviction moves `start`; a coalesced repeat
 /// moves only the head, since it rewrites the newest entry in place.
 fn journal_state(fs: &mut Fs<RamStorage>) -> (u32, u32, [u8; 32]) {
-    let (head, m) = crate::journal::chain_head(&dev(), fs);
+    let (head, m) = crate::journal::chain_head(&dev(), fs).unwrap();
     (m.start, m.seq_next, head)
 }
 
@@ -1769,7 +2098,7 @@ fn config_write_flood_cannot_evict_the_audit_ring() {
     assert_eq!(journal_state(&mut fs).1, 2);
 
     let mut led = [0u8; rsk_led::CONF_LEN];
-    let mut blob = [0u8; rsk_rescue::phy::PHY_MAX_SIZE];
+    let mut blob = [0u8; rsk_phy::PHY_MAX_SIZE];
     for i in 0..200u8 {
         led[0] = i;
         let n = config_write_req(CONFIG_TARGET_LED, &led, false, &mut req);
@@ -1783,7 +2112,7 @@ fn config_write_flood_cannot_evict_the_audit_ring() {
         )
         .unwrap();
 
-        let phy = rsk_rescue::phy::PhyData {
+        let phy = rsk_phy::PhyData {
             presence_timeout: Some(i + 1),
             ..Default::default()
         };
@@ -1821,10 +2150,7 @@ fn config_write_flood_cannot_evict_the_audit_ring() {
     let mut cur = [0u8; rsk_led::CONF_LEN];
     assert_eq!(fs.read(EF_LED_CONF, &mut cur), Some(rsk_led::CONF_LEN));
     assert_eq!(cur, led);
-    assert_eq!(
-        rsk_rescue::phy::load(&mut fs).unwrap().presence_timeout,
-        Some(200)
-    );
+    assert_eq!(rsk_phy::load(&mut fs).unwrap().presence_timeout, Some(200));
 }
 
 #[test]
@@ -1833,10 +2159,8 @@ fn phy_config_write_repairs_an_unreadable_record() {
     // or unreadable EF_PHY reads as `None`, and a host writing the default values to
     // repair it would otherwise be answered `Ok` with nothing stored.
     let (mut fs, mut rng, mut st) = setup();
-    let mut blob = [0u8; rsk_rescue::phy::PHY_MAX_SIZE];
-    let blen = rsk_rescue::phy::PhyData::default()
-        .serialize(&mut blob)
-        .unwrap();
+    let mut blob = [0u8; rsk_phy::PHY_MAX_SIZE];
+    let blen = rsk_phy::PhyData::default().serialize(&mut blob).unwrap();
     let mut req = [0u8; 128];
     let n = config_write_req(CONFIG_TARGET_PHY, &blob[..blen], false, &mut req);
     let mut out = [0u8; 16];
@@ -1851,7 +2175,7 @@ fn phy_config_write_repairs_an_unreadable_record() {
         ),
         Ok(0)
     );
-    assert!(rsk_rescue::phy::load(&mut fs).is_some(), "record written");
+    assert!(rsk_phy::load(&mut fs).is_some(), "record written");
 }
 
 #[test]
@@ -1864,11 +2188,11 @@ fn idempotent_phy_and_led_config_writes_append_no_journal_entry() {
     fs.put(crate::consts::EF_AUDIT_ENABLED, &[1]).unwrap();
     let mut out = [0u8; 16];
 
-    let phy = rsk_rescue::phy::PhyData {
+    let phy = rsk_phy::PhyData {
         presence_timeout: Some(45),
         ..Default::default()
     };
-    let mut blob = [0u8; rsk_rescue::phy::PHY_MAX_SIZE];
+    let mut blob = [0u8; rsk_phy::PHY_MAX_SIZE];
     let blen = phy.serialize(&mut blob).unwrap();
     let mut req = [0u8; 128];
     let n = config_write_req(CONFIG_TARGET_PHY, &blob[..blen], false, &mut req);
@@ -1892,10 +2216,7 @@ fn idempotent_phy_and_led_config_writes_append_no_journal_entry() {
     )
     .unwrap();
     assert_eq!(journal_state(&mut fs), before);
-    assert_eq!(
-        rsk_rescue::phy::load(&mut fs).unwrap().presence_timeout,
-        Some(45)
-    );
+    assert_eq!(rsk_phy::load(&mut fs).unwrap().presence_timeout, Some(45));
 
     let mut led = [0u8; rsk_led::CONF_LEN];
     for (i, b) in led.iter_mut().enumerate() {
@@ -1952,23 +2273,49 @@ fn idempotent_phy_and_led_config_writes_append_no_journal_entry() {
 #[test]
 fn undefined_vendor_subcommand_is_invalid_parameter() {
     let (mut fs, mut rng, mut st) = setup();
-    let mut req = [0u8; 32];
+    let mut req = [0u8; 128];
     let mut out = [0u8; 64];
-    for subcmd in [0x00u64, 0x0F, 0x7F] {
-        let n = one_byte_req(&mut req, subcmd);
-        let e = call(
-            &mut fs,
-            &mut rng,
-            &mut st,
-            &mut AlwaysConfirm,
-            &req[..n],
-            &mut out,
-        );
-        assert_eq!(
-            e,
-            Err(CtapError::InvalidParameter),
-            "vendor subcommand {subcmd:#04x}"
-        );
+    // 0x10 is the first id past the last one served (CONFIG_COMMANDS, 0x0F).
+    for subcmd in [0x00u64, 0x10, 0x7F] {
+        for parameters in [false, true] {
+            let mut enc = Encoder::new(Cursor::new(&mut req[..]));
+            enc.map(1 + u64::from(parameters))
+                .unwrap()
+                .u8(1)
+                .unwrap()
+                .u64(subcmd)
+                .unwrap();
+            if parameters {
+                enc.u8(2)
+                    .unwrap()
+                    .map(1)
+                    .unwrap()
+                    .u8(1)
+                    .unwrap()
+                    .array(2)
+                    .unwrap()
+                    .null()
+                    .unwrap()
+                    .bool(true)
+                    .unwrap();
+            }
+            let n = enc.writer().position();
+            out.fill(0xA5);
+            let e = call(
+                &mut fs,
+                &mut rng,
+                &mut st,
+                &mut AlwaysConfirm,
+                &req[..n],
+                &mut out,
+            );
+            assert_eq!(
+                e,
+                Err(CtapError::InvalidParameter),
+                "vendor subcommand {subcmd:#04x}, parameters={parameters}"
+            );
+            assert_eq!(out, [0xA5; 64]);
+        }
     }
 }
 
@@ -2034,18 +2381,21 @@ fn mse_coordinate_must_be_exactly_32_bytes() {
 /// token it belongs to is found missing.
 #[test]
 fn an_unsupported_protocol_is_judged_before_the_missing_token() {
+    // ATT_CLEAR rather than BACKUP_EXPORT for the reason in
+    // `a_gated_subcommand_spends_the_mse_channel`: the ordering under test is inside
+    // the shared `gate()`, and `fips-profile` answers export before ever reaching it.
     for proto in [0u64, 3, 255] {
         let (mut fs, mut rng, mut st) = setup();
         fs.put(EF_PIN, &[8, 4, 1]).unwrap();
         let _ = handshake(&mut fs, &mut rng, &mut st);
-        let mut req = [0u8; 32];
+        let mut req = [0u8; 128];
         let n = {
             let mut e = Encoder::new(Cursor::new(&mut req[..]));
             e.map(2)
                 .unwrap()
                 .u8(1)
                 .unwrap()
-                .u64(VENDOR_BACKUP_EXPORT)
+                .u64(VENDOR_ATT_CLEAR)
                 .unwrap()
                 .u8(3)
                 .unwrap()
@@ -2067,4 +2417,1366 @@ fn an_unsupported_protocol_is_judged_before_the_missing_token() {
             "protocol {proto}"
         );
     }
+}
+
+/// Run one vendor request and take the two marks it left for the transport.
+fn marks<S: Storage>(
+    fs: &mut Fs<S>,
+    rng: &mut SeqRng,
+    st: &mut FidoState,
+    req: &[u8],
+) -> (bool, bool, bool) {
+    let mut out = [0u8; 64];
+    let ok = call(fs, rng, st, &mut AlwaysConfirm, req, &mut out).is_ok();
+    (ok, st.take_led_written(), st.take_phy_written())
+}
+
+/// What a CONFIG_WRITE marks for the transport to apply once it is answered: every
+/// LED write, a replay included (applied live, as the CCID SET LED is), and a phy
+/// record it changed. A refused write, the other target and a read mark nothing.
+#[test]
+fn config_write_marks_only_the_live_effects_it_owes() {
+    let (mut fs, medium, mut rng, mut st) = setup_stuck();
+    let led = [0x11u8; rsk_led::CONF_LEN];
+    let phy = |timeout| {
+        let mut blob = [0u8; rsk_phy::PHY_MAX_SIZE];
+        let rec = rsk_phy::PhyData {
+            presence_timeout: Some(timeout),
+            ..Default::default()
+        };
+        let n = rec.serialize(&mut blob).unwrap();
+        blob[..n].to_vec()
+    };
+    let req = |target, blob: &[u8]| {
+        let mut buf = [0u8; 128];
+        let n = config_write_req(target, blob, false, &mut buf);
+        buf[..n].to_vec()
+    };
+    let mut read = [0u8; 32];
+    let rn = config_read_req(CONFIG_TARGET_LED, &mut read);
+    let rows = [
+        (
+            "a DEV_CONF write",
+            req(CONFIG_TARGET_DEV_CONF, DEV_CONF_BLOB),
+            (true, false, false),
+        ),
+        ("a CONFIG_READ", read[..rn].to_vec(), (true, false, false)),
+        (
+            "an LED block one byte short",
+            req(CONFIG_TARGET_LED, &led[..rsk_led::CONF_LEN - 1]),
+            (false, false, false),
+        ),
+        (
+            "an LED write",
+            req(CONFIG_TARGET_LED, &led),
+            (true, true, false),
+        ),
+        (
+            "its replay",
+            req(CONFIG_TARGET_LED, &led),
+            (true, true, false),
+        ),
+        (
+            "a phy write",
+            req(CONFIG_TARGET_PHY, &phy(45)),
+            (true, false, true),
+        ),
+        (
+            "its replay",
+            req(CONFIG_TARGET_PHY, &phy(45)),
+            (true, false, false),
+        ),
+    ];
+    for (name, request, want) in rows {
+        assert_eq!(marks(&mut fs, &mut rng, &mut st, &request), want, "{name}");
+    }
+    // A changed record the store cannot read back is refused before anything lands.
+    medium.stick(Some(rsk_phy::EF_PHY));
+    let refused = marks(
+        &mut fs,
+        &mut rng,
+        &mut st,
+        &req(CONFIG_TARGET_PHY, &phy(50)),
+    );
+    medium.stick(None);
+    assert_eq!(refused, (false, false, false), "a refused phy write");
+}
+
+/// A provisioned card on a medium whose reads of one chosen record can be made to
+/// fault — the vendor twin of [`setup`].
+fn setup_stuck() -> (
+    Fs<rsk_fs::storage::faults::ProbeStuck>,
+    rsk_fs::storage::faults::ProbeMedium,
+    SeqRng,
+    FidoState,
+) {
+    let (backend, medium) = rsk_fs::storage::faults::ProbeStuck::new();
+    let mut fs = Fs::new(backend);
+    fs.scan();
+    let mut rng = SeqRng(1);
+    ensure_seed(&dev(), &mut fs, &mut rng).unwrap();
+    (fs, medium, rng, FidoState::new())
+}
+
+/// R1: `pin_gate` is the ONLY PIN half of the vendor gate, and `VENDOR_MSE` is
+/// ungated — so a faulted `EF_PIN` probe reading as "no PIN configured" handed the
+/// master seed to any host that could take one touch (none at all on a no-touch
+/// build).
+#[cfg(not(feature = "fips-profile"))]
+#[test]
+fn a_faulted_pin_probe_does_not_waive_the_vendor_pin_gate() {
+    let (mut fs, medium, mut rng, mut st) = setup_stuck();
+    fs.put(EF_PIN, &[8, 4, 1]).unwrap();
+    let mut req = [0u8; 128];
+    let mut out = [0u8; 128];
+
+    let _ = handshake(&mut fs, &mut rng, &mut st);
+    let n = export_req(&mut req, &st);
+    assert_eq!(
+        call(
+            &mut fs,
+            &mut rng,
+            &mut st,
+            &mut AlwaysConfirm,
+            &req[..n],
+            &mut out
+        ),
+        Err(CtapError::PuatRequired),
+        "control: a PIN-protected card demands a pinUvAuthToken"
+    );
+
+    let _ = handshake(&mut fs, &mut rng, &mut st);
+    let n = export_req(&mut req, &st);
+    medium.stick(Some(EF_PIN));
+    assert_eq!(
+        call(
+            &mut fs,
+            &mut rng,
+            &mut st,
+            &mut AlwaysConfirm,
+            &req[..n],
+            &mut out
+        ),
+        Err(CtapError::Other),
+        "a faulted EF_PIN probe waived the gate and exported the master seed"
+    );
+}
+
+/// R2: `BACKUP_FINALIZE` is irreversible short of a reset, and one faulted
+/// `EF_BACKUP_SEALED` probe reopened the export window it closed.
+#[cfg(not(feature = "fips-profile"))]
+#[test]
+fn a_faulted_sealed_probe_does_not_reopen_the_export_window() {
+    let (mut fs, medium, mut rng, mut st) = setup_stuck();
+    let mut req = [0u8; 128];
+    let mut out = [0u8; 128];
+
+    let n = one_byte_req(&mut req, VENDOR_BACKUP_FINALIZE);
+    call(
+        &mut fs,
+        &mut rng,
+        &mut st,
+        &mut AlwaysConfirm,
+        &req[..n],
+        &mut out,
+    )
+    .unwrap();
+
+    let n = export_req(&mut req, &st);
+    let _ = handshake(&mut fs, &mut rng, &mut st);
+    assert_eq!(
+        call(
+            &mut fs,
+            &mut rng,
+            &mut st,
+            &mut AlwaysConfirm,
+            &req[..n],
+            &mut out
+        ),
+        Err(CtapError::NotAllowed),
+        "control: a sealed card refuses the export"
+    );
+
+    let _ = handshake(&mut fs, &mut rng, &mut st);
+    medium.stick(Some(EF_BACKUP_SEALED));
+    assert_eq!(
+        call(
+            &mut fs,
+            &mut rng,
+            &mut st,
+            &mut AlwaysConfirm,
+            &req[..n],
+            &mut out
+        ),
+        Err(CtapError::Other),
+        "a faulted EF_BACKUP_SEALED probe reopened the sealed export window"
+    );
+}
+
+/// A presence that offers built-in UV and declines the pad entry — the device-PIN
+/// half of [`pin_gate`] runs only when `uv_available`.
+#[cfg(not(feature = "fips-profile"))]
+struct UvDecline;
+#[cfg(not(feature = "fips-profile"))]
+impl UserPresence for UvDecline {
+    fn request(&mut self, _confirm: crate::Confirm<'_>) -> Presence {
+        Presence::Confirmed
+    }
+    fn uv_available(&self) -> bool {
+        true
+    }
+    fn collect_device_pin(&mut self, _min_len: usize, _out: &mut [u8]) -> crate::PinEntry {
+        crate::PinEntry::Declined
+    }
+}
+
+/// R1's second spelling: `pin_gate` reads TWO records, and a display build's owner
+/// often sets only the **device** PIN. A faulted `EF_DEVICE_PIN` probe waived the
+/// gate exactly as a faulted `EF_PIN` one did.
+#[cfg(not(feature = "fips-profile"))]
+#[test]
+fn a_faulted_device_pin_probe_does_not_waive_the_vendor_pin_gate() {
+    let (mut fs, medium, mut rng, mut st) = setup_stuck();
+    fs.put(crate::consts::EF_DEVICE_PIN, &[8, 4, 1]).unwrap();
+    let mut req = [0u8; 128];
+    let mut out = [0u8; 128];
+
+    let _ = handshake(&mut fs, &mut rng, &mut st);
+    let n = export_req(&mut req, &st);
+    assert_eq!(
+        call(
+            &mut fs,
+            &mut rng,
+            &mut st,
+            &mut UvDecline,
+            &req[..n],
+            &mut out
+        ),
+        Err(CtapError::OperationDenied),
+        "control: the device PIN is collected on the pad, and declining refuses"
+    );
+
+    let _ = handshake(&mut fs, &mut rng, &mut st);
+    let n = export_req(&mut req, &st);
+    medium.stick(Some(crate::consts::EF_DEVICE_PIN));
+    assert_eq!(
+        call(
+            &mut fs,
+            &mut rng,
+            &mut st,
+            &mut UvDecline,
+            &req[..n],
+            &mut out
+        ),
+        Err(CtapError::Other),
+        "a faulted EF_DEVICE_PIN probe waived the gate and exported the master seed"
+    );
+}
+
+/// R2's second spelling: the trusted display's Backup screen offers the on-device
+/// recovery-phrase reveal on `!sealed`, so the same faulted probe re-opened the
+/// reveal that `BACKUP_FINALIZE` shut. `backup_status` / `backup_sealed` resolve to
+/// SEALED now.
+#[test]
+fn a_faulted_sealed_probe_reads_as_sealed_on_the_display() {
+    let (mut fs, medium, _rng, _st) = setup_stuck();
+    fs.put(EF_BACKUP_SEALED, &[1]).unwrap();
+    assert!(backup_sealed(&mut fs));
+    assert!(backup_status(&mut fs).sealed);
+    medium.stick(Some(EF_BACKUP_SEALED));
+    assert!(
+        backup_sealed(&mut fs),
+        "a faulted probe re-opened the sealed export window for the Security row"
+    );
+    assert!(
+        backup_status(&mut fs).sealed,
+        "and for the Backup screen's recovery-phrase reveal"
+    );
+}
+
+/// `lock_engaged` resolves a probe it could not serve to ENGAGED, and `BACKUP_LOAD`
+/// is one of the gates that reads it: a restore next to a live wrapped blob leaves
+/// two competing seeds, and every credential is sealed under one of them. The two
+/// halves — `lock_state`'s probes and the `unwrap_or(true)` above them — are held
+/// here together, because either one collapsing lets the same load through.
+#[cfg(not(feature = "fips-profile"))]
+#[test]
+fn a_faulted_lock_probe_does_not_admit_a_load_over_a_wrapped_seed() {
+    let (mut fs, medium, mut rng, mut st) = setup_stuck();
+    // The soft-locked shape: the wrapped blob is what is on flash.
+    fs.put_key(
+        EF_KEY_DEV_ENC,
+        rsk_fs::Sealed::wrap(&[0x5Cu8; LOCK_BLOB_LEN]),
+    )
+    .unwrap();
+    fs.delete_key(EF_KEY_DEV).unwrap();
+    assert!(lock_engaged(&mut fs), "control: the device reads locked");
+    let wrapped = medium
+        .value(EF_KEY_DEV_ENC.get())
+        .expect("the wrapped blob is on the medium");
+
+    let host = handshake(&mut fs, &mut rng, &mut st);
+    let mut blob = [0u8; LOCK_BLOB_LEN];
+    let nonce = [0x07u8; 12];
+    let mut buf = [0x33u8; 32];
+    let tag = chacha20poly1305_encrypt(&host.key, &nonce, &host.aad, &mut buf);
+    blob[..12].copy_from_slice(&nonce);
+    blob[12..44].copy_from_slice(&buf);
+    blob[44..].copy_from_slice(&tag);
+    let mut req = [0u8; 128];
+    let n = load_req(&mut req, &blob);
+    let mut out = [0u8; 16];
+
+    medium.stick(Some(EF_KEY_DEV_ENC.get()));
+    let r = call(
+        &mut fs,
+        &mut rng,
+        &mut st,
+        &mut AlwaysConfirm,
+        &req[..n],
+        &mut out,
+    );
+    medium.stick(None);
+    assert_eq!(
+        medium.value(EF_KEY_DEV_ENC.get()).as_deref(),
+        Some(&wrapped[..]),
+        "a faulted lock probe let a LOAD land beside the wrapped seed"
+    );
+    assert!(
+        medium.value(EF_KEY_DEV.get()).is_none(),
+        "and left a second, plaintext seed competing with it"
+    );
+    assert_eq!(r, Err(CtapError::NotAllowed));
+}
+
+/// `CONFIG_READ` is the baseline `rsk hw` and `rsk led` read-modify-write ON THE
+/// HOST: they read this record, apply the flags the user asked for and send the
+/// result back. Answering a probe the flash could not complete with an empty record
+/// therefore hands the host a phantom baseline — and `rsk hw --get` prints
+/// "(build default)" for every field the owner actually set.
+///
+/// One row per target. The absent arm is unchanged and is what
+/// `config_read_returns_the_phy_record_ungated` and the `rsk led` length check
+/// stand on; only the faulted one moves.
+#[test]
+fn a_faulted_probe_does_not_report_a_config_record_as_empty() {
+    for (target, fid, plant) in [
+        (CONFIG_TARGET_PHY, rsk_phy::EF_PHY, true),
+        (CONFIG_TARGET_LED, EF_LED_CONF, false),
+    ] {
+        let (mut fs, medium, mut rng, mut st) = setup_stuck();
+        if plant {
+            rsk_phy::save(
+                &mut fs,
+                &rsk_phy::PhyData {
+                    vid_pid: Some((0x1234, 0x5678)),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        } else {
+            fs.put(fid, &[7u8; LED_CONF_LEN]).unwrap();
+        }
+        let mut rreq = [0u8; 32];
+        let rn = config_read_req(target, &mut rreq);
+        let mut rout = [0u8; 128];
+
+        // The healthy read first: the blob this command reports is the owner's, so
+        // the refusal below is measured against an answer that carries something
+        // rather than against a response the fixture never filled.
+        let r = call(
+            &mut fs,
+            &mut rng,
+            &mut st,
+            &mut Decline,
+            &rreq[..rn],
+            &mut rout,
+        )
+        .unwrap();
+        let mut d = Decoder::new(&rout[..r]);
+        d.map().unwrap();
+        assert_eq!(d.u8().unwrap(), 1);
+        assert!(
+            !d.bytes().unwrap().is_empty(),
+            "fixture: target {target:#x} reports nothing even without a fault"
+        );
+
+        medium.stick_once(fid);
+        assert_eq!(
+            call(
+                &mut fs,
+                &mut rng,
+                &mut st,
+                &mut Decline,
+                &rreq[..rn],
+                &mut rout,
+            ),
+            Err(CtapError::Other),
+            "CONFIG_READ target {target:#x} reported an unreadable record as an empty one"
+        );
+    }
+}
+
+/// The DEV_CONF merge guard's own row: FIDO `CONFIG_WRITE`, which is UNGATED on
+/// the default build and is the transport an attacker reaches without pcscd.
+///
+/// Two probes of the record run before the guard does — `dev_conf_unchanged` calls
+/// the same merge and then compares — so a suite that drives `persist_dev_conf`
+/// alone leaves the guard shadowed here. Both are aimed at: skip 0 lands on the
+/// short-circuit, which must NOT ack a write it could not decide, and skip 2 lands
+/// on the writer's own merge, which must refuse rather than replace.
+#[test]
+fn a_faulted_dev_conf_probe_over_fido_neither_acks_nor_replaces() {
+    use rsk_devconf::raw::{EF_DEV_CONF, TAG_AUTO_EJECT_TIMEOUT, TAG_USB_ENABLED};
+    // The owner's record: the applications mask plus a field the delta omits.
+    let owner: &[u8] = &[
+        TAG_USB_ENABLED,
+        2,
+        0x02,
+        0x00,
+        TAG_AUTO_EJECT_TIMEOUT,
+        2,
+        0,
+        0x1E,
+    ];
+    // `ykman config usb --enable OATH`: the one tag it changes.
+    let delta: &[u8] = &[TAG_USB_ENABLED, 2, 0x02, 0x20];
+
+    for (skip, want) in [(0u32, Ok(0)), (2, Err(CtapError::Other))] {
+        let (mut fs, medium, mut rng, mut st) = setup_stuck();
+        rsk_devconf::persist_touched(&[0; 4], &mut fs, owner).unwrap();
+        let before = medium.value(EF_DEV_CONF).expect("record written");
+
+        let mut req = [0u8; 96];
+        let n = config_write_req(CONFIG_TARGET_DEV_CONF, delta, false, &mut req);
+        let mut out = [0u8; 16];
+        medium.stick_after(EF_DEV_CONF, skip);
+        let got = call(
+            &mut fs,
+            &mut rng,
+            &mut st,
+            &mut AlwaysConfirm,
+            &req[..n],
+            &mut out,
+        );
+        medium.stick(None);
+        let after = medium.value(EF_DEV_CONF).expect("record present");
+
+        // The data first: whatever the status word, the field the delta omits is
+        // the thing a collapsed probe destroys.
+        assert!(
+            after.windows(4).any(|w| w == &owner[4..8]),
+            "skip {skip}: the auto-eject field the write never mentioned is gone \
+             ({} bytes stored, was {})",
+            after.len(),
+            before.len()
+        );
+        assert_eq!(got, want, "skip {skip}");
+        if want.is_err() {
+            assert_eq!(after, before, "a refused write must store nothing");
+        }
+    }
+}
+
+/// `Fs::read` answers the record's FULL length, not what it copied — the doc
+/// comment says so — and `ATT_STATE` sliced `chain[..n]` with no clamp. The record
+/// it reads is written under a cap that is not constant across builds:
+/// `cert::ATT_CHAIN_MAX` is a `min3` of a store cap, a MAC cap and a RESPONSE cap,
+/// and the response term moves with the PIN/PQC surface — this tree has already
+/// narrowed that cap once. So a key provisioned by a build with the larger cap and
+/// upgraded to one with the smaller has an `EF_ATT_CHAIN` longer than the reader's
+/// buffer, and `ATT_STATE` is UNGATED: no PIN, no touch, no channel.
+///
+/// The assertion is about the ANSWER, not the status word: a device that cannot
+/// hash the chain must still say whether a key is present.
+#[test]
+fn an_att_chain_stored_by_a_build_with_a_larger_cap_does_not_fault_the_state_probe() {
+    let mut fs = Fs::new(RamStorage::new());
+    let mut rng = SeqRng(7);
+    let mut st = FidoState::new();
+    let d = dev();
+    ensure_seed(&d, &mut fs, &mut rng).unwrap();
+
+    // The key has to be there: `att_state` only hashes the chain when one is,
+    // so a probe without it exercises the absent arm and proves nothing. The
+    // first version of this case did exactly that and passed.
+    crate::seed::store_att_key(&d, &mut fs, &[9u8; 32]).unwrap();
+    // One byte past this build's reader. Nothing in the store refuses it:
+    // `ATT_CHAIN_REC_MAX <= MAX_VALUE_BYTES` is asserted at compile time, so the
+    // larger record fits the medium it was written to.
+    let oversized = [0x5Au8; cert::ATT_CHAIN_REC_MAX + 1];
+    fs.put(EF_ATT_CHAIN, &oversized).unwrap();
+
+    let mut req = [0u8; 64];
+    let mut out = [0u8; 512];
+    let n = one_byte_req(&mut req, VENDOR_ATT_STATE);
+    let r = call(
+        &mut fs,
+        &mut rng,
+        &mut st,
+        &mut AlwaysConfirm,
+        &req[..n],
+        &mut out,
+    )
+    .unwrap();
+    // The answer, before the status word: the key is still reported present, and
+    // the chain hash — which this build cannot compute over a record it cannot
+    // hold — is OMITTED rather than published over a prefix.
+    let mut decoder = Decoder::new(&out[..r]);
+    assert_eq!(
+        decoder.map().unwrap(),
+        Some(1),
+        "no chain hash in the answer"
+    );
+    assert_eq!(decoder.u8().unwrap(), 1);
+    assert!(decoder.bool().unwrap(), "the attestation key is present");
+}
+
+/// `vendor::pin_gate` takes the device-PIN branch only when the presence backend
+/// can COLLECT one, and `uv_available()` is false on every backend but the
+/// trusted display (`crates/rsk-sdk/src/presence.rs:92`). `EF_DEVICE_PIN` is not a
+/// display-only record: `is_fido_fid` keeps it, so it survives a reflash from a
+/// display image to a screenless one — and then the branch that would ask for it
+/// cannot run, `EF_PIN` is absent, and the gate falls through to `Ok(())`.
+///
+/// The owner set a device PIN and the second factor silently became "a touch".
+/// The assertion is about the ANSWER, not the status word: an irreversible vendor
+/// operation must not complete.
+#[test]
+fn a_device_pin_no_pad_can_collect_is_not_a_gate_that_may_be_skipped() {
+    let mut fs = Fs::new(RamStorage::new());
+    let mut rng = SeqRng(11);
+    let mut st = FidoState::new();
+    let d = dev();
+    ensure_seed(&d, &mut fs, &mut rng).unwrap();
+    crate::seed::store_att_key(&d, &mut fs, &[3u8; 32]).unwrap();
+    assert!(fs.has_key(EF_ATT_KEY));
+
+    // The display build's record, on a build with no pad. No clientPIN: that is
+    // the configuration the device-PIN branch exists for.
+    crate::clientpin::store_device_pin(&d, &mut fs, b"123456").unwrap();
+    assert!(!fs.has_data(crate::consts::EF_PIN));
+
+    handshake(&mut fs, &mut rng, &mut st);
+    let mut req = [0u8; 64];
+    let mut out = [0u8; 512];
+    let n = one_byte_req(&mut req, VENDOR_ATT_CLEAR);
+    let r = call(
+        &mut fs,
+        &mut rng,
+        &mut st,
+        &mut AlwaysConfirm,
+        &req[..n],
+        &mut out,
+    );
+    assert!(
+        r.is_err(),
+        "an irreversible vendor op completed with a device PIN set and no way to ask for it"
+    );
+    assert!(
+        fs.has_key(EF_ATT_KEY),
+        "the attestation key was destroyed behind a gate nobody could answer"
+    );
+}
+
+/// ATT_CLEAR erases the attestation key and then its chain, cut at every point. A
+/// key with no chain is the harmful survivor — `u2f::cmd_register` takes the
+/// attested branch on the key and then fails the chain read, so every later U2F
+/// REGISTER answers 6F00 — and the order is what keeps that state unreachable: only
+/// a chain with no key can survive, and that one falls back to self-attestation.
+#[test]
+fn a_torn_att_clear_never_leaves_the_key_without_its_chain() {
+    assert!(!rsk_fs::cut::sweep_restarts(
+        || {
+            let (cut, medium) = rsk_fs::storage::faults::Cut::new();
+            let mut fs = Fs::new(cut);
+            let mut rng = SeqRng(1);
+            let d = dev();
+            ensure_seed(&d, &mut fs, &mut rng).unwrap();
+            crate::seed::store_att_key(&d, &mut fs, &[3u8; 32]).unwrap();
+            fs.put(EF_ATT_CHAIN, &[0xC4; 64]).unwrap();
+            (fs, medium)
+        },
+        |fs| {
+            let mut rng = SeqRng(7);
+            let mut st = FidoState::new();
+            handshake(fs, &mut rng, &mut st);
+            let mut req = [0u8; 64];
+            let n = one_byte_req(&mut req, VENDOR_ATT_CLEAR);
+            let mut out = [0u8; 512];
+            call(
+                fs,
+                &mut rng,
+                &mut st,
+                &mut AlwaysConfirm,
+                &req[..n],
+                &mut out,
+            )
+            .is_ok()
+        },
+        |_| {},
+        |fs, budget, _second, completed, medium| {
+            let (key, chain) = (fs.has_key(EF_ATT_KEY), fs.has_data(EF_ATT_CHAIN));
+            assert!(
+                chain || !key,
+                "budget {budget}: the key survived its chain, so U2F REGISTER answers 6F00 — {:?}",
+                medium.ops()
+            );
+            if completed {
+                assert!(
+                    !key && !chain,
+                    "budget {budget}: ATT_CLEAR reported success and something survived"
+                );
+            }
+        },
+    ));
+}
+
+/// LOAD re-keys every credential on the device, and with no PIN `gate` is one touch,
+/// so the replacement is named first, as ATT_IMPORT's is: declining that prompt alone
+/// refuses the load, and a confirmed load asks twice.
+#[test]
+fn load_without_pin_demands_the_named_confirmation() {
+    let (mut fs, mut rng, mut st) = setup();
+    let old = load_keydev(&dev(), &mut fs).unwrap();
+    let new_seed = [0x33u8; 32];
+    let host = handshake(&mut fs, &mut rng, &mut st);
+    let mut req = [0u8; 128];
+    let n = load_req(&mut req, &wrap32(&host, &new_seed));
+    let mut out = [0u8; 16];
+    assert_eq!(
+        call(
+            &mut fs,
+            &mut rng,
+            &mut st,
+            &mut Decline,
+            &req[..n],
+            &mut out
+        ),
+        Err(CtapError::OperationDenied)
+    );
+    assert_eq!(
+        crate::bare(load_keydev(&dev(), &mut fs)),
+        Some(crate::bare(&old)),
+        "a declined load replaced the seed"
+    );
+
+    // The declined attempt spent the channel, so re-handshake and re-wrap.
+    let host = handshake(&mut fs, &mut rng, &mut st);
+    let n = load_req(&mut req, &wrap32(&host, &new_seed));
+    let mut counting = CountingPresence { calls: 0 };
+    call(
+        &mut fs,
+        &mut rng,
+        &mut st,
+        &mut counting,
+        &req[..n],
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(
+        counting.calls, 2,
+        "the seed was replaced on gate's generic touch alone"
+    );
+    assert_eq!(
+        crate::bare(load_keydev(&dev(), &mut fs)),
+        Some(crate::bare(&new_seed))
+    );
+}
+
+/// A LOAD blob that is not `nonce ‖ seed ‖ tag` is refused before any prompt, and the
+/// seed in force stays.
+#[test]
+fn load_of_a_short_blob_is_refused() {
+    let (mut fs, mut rng, mut st) = setup();
+    let old = load_keydev(&dev(), &mut fs).unwrap();
+    let host = handshake(&mut fs, &mut rng, &mut st);
+    let blob = wrap32(&host, &[0x33u8; 32]);
+    let mut req = [0u8; 128];
+    let n = load_req(&mut req, &blob[..LOCK_BLOB_LEN - 1]);
+    let mut out = [0u8; 16];
+    assert_eq!(
+        call(
+            &mut fs,
+            &mut rng,
+            &mut st,
+            &mut AlwaysConfirm,
+            &req[..n],
+            &mut out
+        ),
+        Err(CtapError::MissingParameter)
+    );
+    assert_eq!(
+        crate::bare(load_keydev(&dev(), &mut fs)),
+        Some(crate::bare(&old))
+    );
+}
+
+/// A seed that decrypts but is no P-256 scalar (zero here) is refused, and the seed
+/// every credential derives from stays.
+#[test]
+fn load_of_a_seed_that_is_no_scalar_is_refused() {
+    let (mut fs, mut rng, mut st) = setup();
+    let old = load_keydev(&dev(), &mut fs).unwrap();
+    let host = handshake(&mut fs, &mut rng, &mut st);
+    let mut req = [0u8; 128];
+    let n = load_req(&mut req, &wrap32(&host, &[0u8; 32]));
+    let mut out = [0u8; 16];
+    assert_eq!(
+        call(
+            &mut fs,
+            &mut rng,
+            &mut st,
+            &mut AlwaysConfirm,
+            &req[..n],
+            &mut out
+        ),
+        Err(CtapError::InvalidParameter)
+    );
+    assert_eq!(
+        crate::bare(load_keydev(&dev(), &mut fs)),
+        Some(crate::bare(&old))
+    );
+}
+
+/// LOAD drops the old attestation certificate before the new seed commits (audit
+/// run-32), and a medium that will not drop it refuses the load: the seed never moves
+/// out from under the certificate that signs for it.
+#[test]
+fn load_is_refused_when_the_old_certificate_cannot_be_dropped() {
+    use rsk_fs::storage::faults::RemoveStuck;
+
+    let (backend, medium) = RemoveStuck::new();
+    let mut fs = Fs::new(backend);
+    fs.scan();
+    let mut rng = SeqRng(1);
+    let mut st = FidoState::new();
+    ensure_seed(&dev(), &mut fs, &mut rng).unwrap();
+    let old = load_keydev(&dev(), &mut fs).unwrap();
+    assert!(
+        fs.has_data(EF_EE_DEV),
+        "fixture: a certificate stands over the seed"
+    );
+    let host = handshake(&mut fs, &mut rng, &mut st);
+    medium.refuse(Some(EF_EE_DEV));
+    let mut req = [0u8; 128];
+    let n = load_req(&mut req, &wrap32(&host, &[0x33u8; 32]));
+    let mut out = [0u8; 16];
+    assert_eq!(
+        call(
+            &mut fs,
+            &mut rng,
+            &mut st,
+            &mut AlwaysConfirm,
+            &req[..n],
+            &mut out
+        ),
+        Err(CtapError::Other)
+    );
+    assert_eq!(
+        crate::bare(load_keydev(&dev(), &mut fs)),
+        Some(crate::bare(&old)),
+        "the seed moved under a certificate that did not"
+    );
+}
+
+/// FINALIZE closes the seed export for good — only a reset reopens it — so its touch
+/// is the whole consent: declined, nothing is sealed.
+#[test]
+fn finalize_without_touch_seals_nothing() {
+    let (mut fs, mut rng, mut st) = setup();
+    let mut req = [0u8; 16];
+    let n = one_byte_req(&mut req, VENDOR_BACKUP_FINALIZE);
+    let mut out = [0u8; 16];
+    assert_eq!(
+        call(
+            &mut fs,
+            &mut rng,
+            &mut st,
+            &mut Decline,
+            &req[..n],
+            &mut out
+        ),
+        Err(CtapError::OperationDenied)
+    );
+    assert!(
+        !state_flags(&mut fs, &mut rng, &mut st).0,
+        "a declined FINALIZE sealed the backup"
+    );
+}
+
+/// An attestation key that decrypts but is no P-256 scalar is refused before either
+/// record is written, so no chain lands without the key it certifies.
+#[test]
+fn att_import_of_a_key_that_is_no_scalar_writes_nothing() {
+    let (mut fs, mut rng, mut st) = setup();
+    let host = handshake(&mut fs, &mut rng, &mut st);
+    let mut req = [0u8; 256];
+    let n = att_import_req(&mut req, &wrap32(&host, &[0u8; 32]), &[0x30, 0x03, 1, 2, 3]);
+    let mut out = [0u8; 128];
+    assert_eq!(
+        call(
+            &mut fs,
+            &mut rng,
+            &mut st,
+            &mut AlwaysConfirm,
+            &req[..n],
+            &mut out
+        ),
+        Err(CtapError::InvalidParameter)
+    );
+    assert!(crate::seed::load_att_key(&dev(), &mut fs).is_none());
+    assert!(!fs.has_data(EF_ATT_CHAIN), "a chain landed without its key");
+}
+
+/// Turning the audit trail on or off takes a touch even with no PIN, so a silent host
+/// cannot flip it: declined, logging stays off.
+#[test]
+fn audit_config_without_touch_changes_nothing() {
+    let (mut fs, mut rng, mut st) = setup();
+    let mut req = [0u8; 128];
+    let n = audit_config_req(1, &mut req);
+    let mut out = [0u8; 32];
+    assert_eq!(
+        call(
+            &mut fs,
+            &mut rng,
+            &mut st,
+            &mut Decline,
+            &req[..n],
+            &mut out
+        ),
+        Err(CtapError::OperationDenied)
+    );
+    assert!(
+        !crate::journal::is_enabled(&mut fs),
+        "a declined AUDIT_CONFIG turned logging on"
+    );
+}
+
+/// Target 0 turns the trail off, and journals the DISABLE while logging is still on,
+/// so the last live entry marks when it stopped.
+#[test]
+fn audit_config_disable_journals_the_stop_and_turns_logging_off() {
+    let (mut fs, mut rng, mut st) = setup();
+    let mut req = [0u8; 128];
+    let mut out = [0u8; 32];
+    let n = audit_config_req(1, &mut req);
+    call(
+        &mut fs,
+        &mut rng,
+        &mut st,
+        &mut AlwaysConfirm,
+        &req[..n],
+        &mut out,
+    )
+    .unwrap();
+    assert!(
+        crate::journal::is_enabled(&mut fs),
+        "fixture: logging is on"
+    );
+    let (_, before, _) = journal_state(&mut fs);
+
+    let n = audit_config_req(0, &mut req);
+    let r = call(
+        &mut fs,
+        &mut rng,
+        &mut st,
+        &mut AlwaysConfirm,
+        &req[..n],
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(&out[..r], &[0xA1, 0x01, 0xF4], "the answer is {{1: false}}");
+    assert!(
+        !crate::journal::is_enabled(&mut fs),
+        "a DISABLE left logging on"
+    );
+    let (_, after, _) = journal_state(&mut fs);
+    assert_eq!(
+        after,
+        before + 1,
+        "the DISABLE was not journalled before logging stopped"
+    );
+}
+
+/// A channel-wrapped key is exactly `nonce ‖ key ‖ tag`; a blob of another length is
+/// refused before anything is decrypted.
+#[test]
+fn unlock_with_a_blob_of_the_wrong_length_is_invalid() {
+    let (mut fs, mut rng, mut st) = setup();
+    let _ = handshake(&mut fs, &mut rng, &mut st);
+    let mut req = [0u8; 128];
+    let n = {
+        let mut e = Encoder::new(Cursor::new(&mut req[..]));
+        e.map(2).unwrap();
+        e.u8(1).unwrap().u64(VENDOR_UNLOCK).unwrap();
+        e.u8(2).unwrap().map(1).unwrap().u8(1).unwrap();
+        e.bytes(&[0x5Au8; LOCK_BLOB_LEN - 1]).unwrap();
+        e.writer().position()
+    };
+    let mut out = [0u8; 16];
+    assert_eq!(
+        call(
+            &mut fs,
+            &mut rng,
+            &mut st,
+            &mut AlwaysConfirm,
+            &req[..n],
+            &mut out
+        ),
+        Err(CtapError::InvalidParameter)
+    );
+}
+
+/// UNLOCK carries its key over the MSE channel, so with no channel there is nothing
+/// to open it with.
+#[test]
+fn unlock_without_mse_is_not_allowed() {
+    let (mut fs, mut rng, mut st) = setup();
+    let mut req = [0u8; 128];
+    let n = {
+        let mut e = Encoder::new(Cursor::new(&mut req[..]));
+        e.map(2).unwrap();
+        e.u8(1).unwrap().u64(VENDOR_UNLOCK).unwrap();
+        e.u8(2).unwrap().map(1).unwrap().u8(1).unwrap();
+        e.bytes(&[0x5Au8; LOCK_BLOB_LEN]).unwrap();
+        e.writer().position()
+    };
+    let mut out = [0u8; 16];
+    assert_eq!(
+        call(
+            &mut fs,
+            &mut rng,
+            &mut st,
+            &mut AlwaysConfirm,
+            &req[..n],
+            &mut out
+        ),
+        Err(CtapError::NotAllowed)
+    );
+}
+
+/// An MSE key with a coordinate missing is a missing parameter, and opens no channel.
+#[test]
+fn mse_without_a_coordinate_is_missing_parameter() {
+    let (mut fs, mut rng, mut st) = setup();
+    let (hx, _) = P256Key::from_scalar(&[0x42u8; 32]).unwrap().public_xy();
+    let mut req = [0u8; 200];
+    let n = build_mse_coords(&mut req, &hx, &[]);
+    let mut out = [0u8; 200];
+    assert_eq!(
+        call(
+            &mut fs,
+            &mut rng,
+            &mut st,
+            &mut AlwaysConfirm,
+            &req[..n],
+            &mut out
+        ),
+        Err(CtapError::MissingParameter)
+    );
+    assert!(!st.mse_live(), "a refused MSE left a channel open");
+    let (_, hy) = P256Key::from_scalar(&[0x42u8; 32]).unwrap().public_xy();
+    let n = build_mse_coords(&mut req, &[], &hy);
+    assert_eq!(
+        call(
+            &mut fs,
+            &mut rng,
+            &mut st,
+            &mut AlwaysConfirm,
+            &req[..n],
+            &mut out
+        ),
+        Err(CtapError::MissingParameter)
+    );
+    assert!(!st.mse_live());
+}
+
+/// `{1: subcmd, 3: 2, 4: mac}`: a vendor subcommand with no parameters, carrying a
+/// pinUvAuthParam under `token` over `0xff×32 ‖ 0x41 ‖ subcmd`, as `pin_gate` checks.
+fn authed_one_byte_req(buf: &mut [u8], subcmd: u64, token: &[u8; 32]) -> usize {
+    use rsk_crypto::pinproto;
+
+    let mut vp = [0u8; 34];
+    let vp_len = crate::state::puat_subcommand_msg(&mut vp, CTAP_VENDOR, subcmd as u8, &[]);
+    let mut mac = [0u8; 32];
+    let mlen = pinproto::authenticate(PinProto::Two, token, &vp[..vp_len], &mut mac).unwrap();
+    let mut e = Encoder::new(Cursor::new(buf));
+    e.map(3).unwrap();
+    e.u8(1).unwrap().u64(subcmd).unwrap();
+    e.u8(3).unwrap().u8(2).unwrap();
+    e.u8(4).unwrap().bytes(&mac[..mlen]).unwrap();
+    e.writer().position()
+}
+
+/// With a PIN set, `pin_gate` is the PIN half of the gate on the seed moves, the
+/// attestation identity and the audit chain: it takes a token whose MAC is over this
+/// subcommand AND that carries `acfg`, and then no touch is asked. Before this, the
+/// default build never reached the check, and strict-config only with a good token.
+#[test]
+fn a_gated_read_with_a_pin_takes_only_a_valid_acfg_token() {
+    let (mut fs, mut rng, mut st) = setup();
+    fs.put(EF_PIN, &[8, 4, 1]).unwrap();
+    arm_acfg(&mut st);
+    let mut req = [0u8; 96];
+    let mut out = [0u8; 3072];
+
+    let n = authed_one_byte_req(&mut req, VENDOR_AUDIT_READ, &[0x55; 32]);
+    assert_eq!(
+        call(
+            &mut fs,
+            &mut rng,
+            &mut st,
+            &mut AlwaysConfirm,
+            &req[..n],
+            &mut out
+        ),
+        Err(CtapError::PinAuthInvalid),
+        "a MAC under another key opened the audit journal"
+    );
+
+    let n = authed_one_byte_req(&mut req, VENDOR_AUDIT_READ, &ACFG_TOKEN);
+    st.paut.permissions = crate::state::PERM_GA;
+    assert_eq!(
+        call(
+            &mut fs,
+            &mut rng,
+            &mut st,
+            &mut AlwaysConfirm,
+            &req[..n],
+            &mut out
+        ),
+        Err(CtapError::PinAuthInvalid),
+        "a token without acfg opened the audit journal"
+    );
+
+    arm_acfg(&mut st);
+    assert!(
+        call(
+            &mut fs,
+            &mut rng,
+            &mut st,
+            &mut Decline,
+            &req[..n],
+            &mut out
+        )
+        .is_ok(),
+        "a valid acfg token was refused, or a touch was still asked"
+    );
+}
+
+/// AUDIT_CHECKPOINT signs the chain head with the device key, and takes a touch as
+/// well as the PIN half: declined, nothing is signed. The journal's own tests call
+/// the signer directly, so this gate had never been reached.
+#[test]
+fn audit_checkpoint_without_touch_signs_nothing() {
+    let (mut fs, mut rng, mut st) = setup();
+    fs.put(crate::consts::EF_AUDIT_ENABLED, &[1]).unwrap();
+    st.devk_source = Some(rsk_crypto::FusedKey::open(|out: &mut [u8; 32]| {
+        *out = [7; 32];
+        true
+    }));
+    let mut req = [0u8; 64];
+    let n = {
+        let mut e = Encoder::new(Cursor::new(&mut req[..]));
+        e.map(2).unwrap();
+        e.u8(1).unwrap().u64(VENDOR_AUDIT_CHECKPOINT).unwrap();
+        e.u8(2).unwrap().map(1).unwrap().u8(1).unwrap();
+        e.bytes(&[0x42u8; 32]).unwrap();
+        e.writer().position()
+    };
+    let mut out = [0u8; 512];
+    assert_eq!(
+        call(
+            &mut fs,
+            &mut rng,
+            &mut st,
+            &mut Decline,
+            &req[..n],
+            &mut out
+        ),
+        Err(CtapError::OperationDenied),
+        "a checkpoint was signed without a touch"
+    );
+    assert!(
+        call(
+            &mut fs,
+            &mut rng,
+            &mut st,
+            &mut AlwaysConfirm,
+            &req[..n],
+            &mut out
+        )
+        .is_ok(),
+        "control: a touched checkpoint is signed"
+    );
+}
+
+/// `CONFIG_WRITE`'s three targets, cut at every mutation with the audit journal on:
+/// each writes one record and then counts itself in the journal, so a cut leaves the
+/// old record or the new one, and the journal never counts a config write whose
+/// record did not land. Done means answered `Ok` with the entry in the window.
+#[cfg(not(feature = "strict-config"))]
+#[test]
+fn a_torn_config_write_never_journals_a_record_that_did_not_land() {
+    use crate::tests::journals;
+    use rsk_devconf::raw::EF_DEV_CONF;
+    let phy = rsk_phy::PhyData {
+        presence_timeout: Some(45),
+        ..Default::default()
+    };
+    let mut phy_blob = [0u8; rsk_phy::PHY_MAX_SIZE];
+    let phy_len = phy.serialize(&mut phy_blob).unwrap();
+    let cases: [(&str, u64, u16, &[u8]); 3] = [
+        (
+            "DEV_CONF",
+            CONFIG_TARGET_DEV_CONF,
+            EF_DEV_CONF,
+            DEV_CONF_BLOB,
+        ),
+        (
+            "PHY",
+            CONFIG_TARGET_PHY,
+            rsk_phy::EF_PHY,
+            &phy_blob[..phy_len],
+        ),
+        ("LED", CONFIG_TARGET_LED, EF_LED_CONF, &[0x11; LED_CONF_LEN]),
+    ];
+    let record = |fs: &mut Fs<rsk_fs::storage::faults::Cut>, fid: u16| {
+        let mut buf = [0u8; 256];
+        fs.read(fid, &mut buf).map(|n| buf[..n].to_vec())
+    };
+    for (name, target, fid, blob) in cases {
+        let provision = || {
+            let (cut, medium) = rsk_fs::storage::faults::Cut::new();
+            let mut fs = Fs::new(cut);
+            crate::journal::set_enabled(&mut fs, true).unwrap();
+            (fs, medium)
+        };
+        let write = |fs: &mut Fs<rsk_fs::storage::faults::Cut>| {
+            let mut req = [0u8; 128];
+            let n = config_write_req(target, blob, false, &mut req);
+            let mut out = [0u8; 16];
+            let mut st = FidoState::new();
+            call(
+                fs,
+                &mut SeqRng(1),
+                &mut st,
+                &mut AlwaysConfirm,
+                &req[..n],
+                &mut out,
+            )
+        };
+        let (mut healthy, _) = provision();
+        assert_eq!(write(&mut healthy), Ok(0), "{name}");
+        let after = record(&mut healthy, fid);
+        assert!(after.is_some(), "{name}: the write stored nothing to sweep");
+        assert!(!rsk_fs::cut::sweep_restarts(
+            provision,
+            |fs| write(fs).is_ok() && journals(&dev(), fs, crate::journal::EV_CONFIG_WRITE),
+            |_| {},
+            |fs, budget, _second, completed, medium| {
+                let now = record(fs, fid);
+                assert!(
+                    now.is_none() || now == after,
+                    "{name}, budget {budget}: {now:02x?} is neither record — {:?}",
+                    medium.ops()
+                );
+                if journals(&dev(), fs, crate::journal::EV_CONFIG_WRITE) {
+                    assert_eq!(
+                        now,
+                        after,
+                        "{name}, budget {budget}: journalled a write that did not land — {:?}",
+                        medium.ops()
+                    );
+                }
+                if completed {
+                    assert_eq!(now, after, "{name}, budget {budget}: reported done, is not");
+                }
+            },
+        ));
+    }
+}
+
+/// A loaded seed is a new credential store — the credentials sealed under the old one
+/// no longer open — so `BACKUP_LOAD` moves the store tag too (CTAP 2.3 §6.6).
+#[test]
+fn load_moves_the_credential_store_tag() {
+    let (mut fs, mut rng, mut st) = setup();
+    let before = crate::credential::cred_store_state(&mut fs).unwrap();
+    let host = handshake(&mut fs, &mut rng, &mut st);
+    let nonce = [0x07u8; 12];
+    let mut sealed = [0x33u8; 32];
+    let mac = chacha20poly1305_encrypt(&host.key, &nonce, &host.aad, &mut sealed);
+    let mut blob = [0u8; LOCK_BLOB_LEN];
+    blob[..12].copy_from_slice(&nonce);
+    blob[12..44].copy_from_slice(&sealed);
+    blob[44..].copy_from_slice(&mac);
+    let mut req = [0u8; 128];
+    let n = load_req(&mut req, &blob);
+    let mut out = [0u8; 16];
+    call(
+        &mut fs,
+        &mut rng,
+        &mut st,
+        &mut AlwaysConfirm,
+        &req[..n],
+        &mut out,
+    )
+    .unwrap();
+    assert_ne!(
+        crate::credential::cred_store_state(&mut fs).unwrap(),
+        before,
+        "a loaded seed left the store tag where the old store had it"
+    );
+}
+
+/// CONFIG_WRITE's phy and LED targets under a configuration lock; its own file, it
+/// needs this module's fixtures.
+#[path = "vendor_lock_tests.rs"]
+mod config_lock;
+
+/// The vendor config command list (`0x41`/`0x0F`); its own file, it needs this
+/// module's fixtures.
+#[path = "vendor_caps_tests.rs"]
+mod config_commands;
+
+#[path = "vendor_pad_tests.rs"]
+mod vendor_pad_tests;
+
+#[path = "vendor_recovery_tests.rs"]
+mod recovery;
+
+#[path = "vendor_coverage_tests.rs"]
+mod coverage_boundaries;
+
+#[path = "vendor_restart_tests.rs"]
+mod restarts;
+
+#[test]
+fn a_full_width_off_curve_mse_peer_cannot_publish_a_channel() {
+    let (mut fs, mut rng, mut state) = setup();
+    let mut request = [0; 256];
+    let n = build_mse(&mut request, &[0; 32], &[0; 32]);
+    let generation = fs.write_gen();
+    let mut output = [0xA5; 256];
+    assert_eq!(
+        call(
+            &mut fs,
+            &mut rng,
+            &mut state,
+            &mut AlwaysConfirm,
+            &request[..n],
+            &mut output
+        ),
+        Err(CtapError::InvalidParameter)
+    );
+    assert!(!state.mse_live());
+    assert_eq!(fs.write_gen(), generation);
+    assert_eq!(output, [0xA5; 256]);
+}
+
+#[test]
+fn a_tampered_channel_key_cannot_be_opened_or_grant_the_seed() {
+    let (mut fs, mut rng, mut state) = setup();
+    let host = handshake(&mut fs, &mut rng, &mut state);
+    let mut blob = host_wrap(&host, &[0x55; 32], &[0x11; 12]);
+    let channel = state.take_mse().unwrap();
+    assert_eq!(
+        open_channel_key(&channel, &blob).unwrap().expose(),
+        &[0x55; 32]
+    );
+    blob[LOCK_BLOB_LEN - 1] ^= 1;
+    assert!(matches!(
+        open_channel_key(&channel, &blob),
+        Err(CtapError::InvalidParameter)
+    ));
+    assert!(state.keydev_dec.is_none());
+}
+
+#[test]
+fn repeated_mse_cannot_replace_the_live_channel_in_every_profile() {
+    let (mut fs, mut rng, mut state) = setup();
+    let host = handshake(&mut fs, &mut rng, &mut state);
+    assert_eq!(state.mse_key_for_test(), Some(host.key));
+    let (x, y) = P256Key::from_scalar(&[0x43; 32]).unwrap().public_xy();
+    let mut request = [0; 200];
+    let n = build_mse(&mut request, &x, &y);
+    let generation = fs.write_gen();
+    let mut out = [0xa5; 200];
+    assert_eq!(
+        call(
+            &mut fs,
+            &mut rng,
+            &mut state,
+            &mut AlwaysConfirm,
+            &request[..n],
+            &mut out
+        ),
+        Err(CtapError::NotAllowed)
+    );
+    assert_eq!(state.mse_key_for_test(), Some(host.key));
+    assert!(state.mse_live());
+    assert_eq!(fs.write_gen(), generation);
+    assert_eq!(out, [0xa5; 200]);
+    assert_eq!(
+        call(
+            &mut fs,
+            &mut rng,
+            &mut state,
+            &mut AlwaysConfirm,
+            &request[..n],
+            &mut out
+        ),
+        Err(CtapError::NotAllowed)
+    );
+    let channel = state.take_mse().unwrap();
+    let blob = host_wrap(&host, &[0x55; 32], &[0x11; 12]);
+    assert_eq!(
+        open_channel_key(&channel, &blob).unwrap().expose(),
+        &[0x55; 32]
+    );
+}
+
+#[test]
+fn declining_the_shared_load_gate_preserves_the_owner_and_spends_the_channel() {
+    struct DeclineSecond(usize);
+    impl UserPresence for DeclineSecond {
+        fn request(&mut self, _: crate::Confirm<'_>) -> Presence {
+            self.0 += 1;
+            if self.0 == 1 {
+                Presence::Confirmed
+            } else {
+                Presence::Timeout
+            }
+        }
+    }
+    let (mut fs, mut rng, mut state) = setup();
+    let original = load_keydev(&dev(), &mut fs).unwrap();
+    let host = handshake(&mut fs, &mut rng, &mut state);
+    let mut request = [0; 128];
+    let n = load_req(&mut request, &wrap32(&host, &[0x33; 32]));
+    let generation = fs.write_gen();
+    let mut presence = DeclineSecond(0);
+    let mut out = [0xa5; 16];
+    assert_eq!(
+        call(
+            &mut fs,
+            &mut rng,
+            &mut state,
+            &mut presence,
+            &request[..n],
+            &mut out
+        ),
+        Err(CtapError::OperationDenied)
+    );
+    assert_eq!(presence.0, 2);
+    assert!(!state.mse_live());
+    assert_eq!(
+        load_keydev(&dev(), &mut fs).unwrap().expose(),
+        original.expose()
+    );
+    assert_eq!(fs.write_gen(), generation);
+    assert_eq!(out, [0xa5; 16]);
 }

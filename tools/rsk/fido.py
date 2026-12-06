@@ -5,18 +5,28 @@
 
 set-pin:       set or change the FIDO2 clientPIN (no touch).
 list-passkeys: list discoverable credentials via credentialManagement (needs PIN).
+attestation:   org attestation key/chain, and who gets vendor-facilitated EA.
 """
 import sys
 from getpass import getpass
 
 from .common import add_pin_arg, device_has_pin, die, die_ctap_pin_error, resolve_pin, sanitize
 
-#: Largest attestation chain the device stores — `rsk_fido::cert::ATT_CHAIN_MAX`,
-#: i.e. `rsk_fs::MAX_VALUE_BYTES - 1 - 2 * ATT_CHAIN_MAX_CERTS` = 4078 − 1 − 8. It
-#: used to be a flat 2048; when the ceiling moved to what a flash record actually
-#: holds, this pre-flight check kept the old number, so a chain in the 11-byte gap
-#: passed here and was refused by the device as a bare CTAP error.
-ATT_CHAIN_MAX = 4069
+#: Largest attestation chain the device accepts — `rsk_fido::cert::ATT_CHAIN_MAX`,
+#: the tightest of three ceilings: the store's per-value cap, the pinUvAuth MAC
+#: scratch (`MAX_RAW_SUBPARA - ATT_SUBPARA_OVERHEAD`), and what leaves room for the
+#: worst-case makeCredential inside `maxMsgSize`. The MAC scratch binds today. Kept
+#: here so `attestation import` refuses an over-long chain before it touches the
+#: device; `test_att_chain_max_still_matches_the_firmware` re-derives it from the
+#: Rust sources so this number cannot drift.
+ATT_CHAIN_MAX = 2132
+
+#: authenticatorConfig vendorPrototype id for the vendor-facilitated (type 1)
+#: enterprise-attestation RP list — `rsk_fido::consts::CONFIG_EA_RPIDS`.
+CONFIG_EA_RPIDS = 0x0E6841934E719BE7
+#: `rsk_fido::consts::MAX_EA_RPIDS`. Checked here so an over-long list is named
+#: as such instead of coming back as a bare CTAP2_ERR_KEY_STORE_FULL.
+MAX_EA_RPIDS = 8
 
 try:
     from fido2.ctap import CtapError
@@ -24,6 +34,7 @@ try:
     from fido2.ctap2 import Ctap2
     from fido2.ctap2.pin import ClientPin
     from fido2.ctap2.credman import CredentialManagement as CM
+    from fido2.ctap2.config import Config
 except ImportError:
     CtapHidDevice = None
 
@@ -38,6 +49,13 @@ def register(sub):
     lp = g.add_parser("list-passkeys", help="list discoverable credentials")
     add_pin_arg(lp)
     lp.set_defaults(func=list_passkeys)
+    pp = g.add_parser("pin-policy", help="show or strengthen the FIDO2 PIN policy")
+    add_pin_arg(pp)
+    pp.add_argument("--min-length", type=int, choices=range(4, 64), metavar="4-63")
+    pp.add_argument("--rp-id", action="append", help="RP allowed to read the PIN policy (repeatable)")
+    pp.add_argument("--force-change", action="store_true", help="require changing the current PIN")
+    pp.add_argument("--complexity", action="store_true", help="reject trivial PINs until factory reset")
+    pp.set_defaults(func=pin_policy)
 
     a = g.add_parser("attestation", help="org attestation key/chain (enterprise)")
     ga = a.add_subparsers(dest="acmd", required=True)
@@ -51,6 +69,12 @@ def register(sub):
     c.set_defaults(func=att_clear)
     ga.add_parser("status", help="show whether an org attestation is installed").set_defaults(
         func=att_status)
+    r = ga.add_parser("set-rpids",
+                      help="set the RPs that get vendor-facilitated (type 1) EA")
+    r.add_argument("rp_id", nargs="*", help=f"relying-party ids (max {MAX_EA_RPIDS})")
+    r.add_argument("--clear", action="store_true", help="remove every listed RP")
+    add_pin_arg(r, help="FIDO2 PIN (authenticatorConfig requires one; prompted if omitted)")
+    r.set_defaults(func=att_set_rpids)
 
 
 def _ctap(exclusive=False):
@@ -75,6 +99,30 @@ def _ctap(exclusive=False):
     if "FIDO_2_0" not in ctap.info.versions:
         die("device does not advertise FIDO2")
     return ctap
+
+
+def pin_policy(args):
+    ctap = _ctap(exclusive=True)
+    changing = (args.min_length is not None or args.rp_id is not None
+                or args.force_change or args.complexity)
+    if changing:
+        if not ctap.info.options.get("clientPin"):
+            die("set a FIDO2 PIN before configuring its policy")
+        cp = ClientPin(ctap)
+        pin = resolve_pin(args, has_pin=True, required=True)
+        try:
+            token = cp.get_pin_token(pin, ClientPin.PERMISSION.AUTHENTICATOR_CFG)
+            Config(ctap, cp.protocol, token).set_min_pin_length(
+                min_pin_length=args.min_length, rp_ids=args.rp_id,
+                force_change_pin=args.force_change, pin_complexity_policy=args.complexity)
+        except CtapError as e:
+            die_ctap_pin_error(e, cp)
+        except ValueError as e:
+            die(str(e))
+    info = ctap.get_info()
+    print(f"Minimum PIN length: {int(info.min_pin_length)} code points")
+    print(f"PIN complexity policy: {'enabled' if info.pin_complexity_policy else 'disabled'}")
+    print(f"PIN change required: {'yes' if info.force_pin_change else 'no'}")
 
 
 def set_pin(args):
@@ -218,6 +266,42 @@ def att_clear(args):
     print("org attestation removed ✓ (back to the self-signed device cert)")
 
 
+def att_set_rpids(args):
+    from .common import connect_fido
+    from .lock import _config_vendor
+
+    # The device has no read path for this list, so an accidental empty argv would
+    # clear it with nothing to compare against afterwards: make the clear explicit.
+    if bool(args.rp_id) == args.clear:
+        die("give the rp ids to allow, or --clear to remove them all")
+    if len(args.rp_id) > MAX_EA_RPIDS:
+        die(f"{len(args.rp_id)} rp ids, max {MAX_EA_RPIDS} (the device refuses the whole list)")
+    dev, cid = connect_fido(exclusive=True)
+    pin = resolve_pin(args, has_pin=device_has_pin(dev, cid), required=True)
+    st = _config_vendor(dev, cid, pin, CONFIG_EA_RPIDS, rp_ids=list(args.rp_id))
+    if st == 0x28:
+        die("device refused the list as too long (CTAP2_ERR_KEY_STORE_FULL)")
+    if st != 0:
+        die(f"set-rpids failed: {st:#x}")
+    if args.clear:
+        print("enterprise rp list cleared ✓ — type-1 EA now qualifies no RP")
+    else:
+        print(f"enterprise rp list set ✓ — {len(args.rp_id)} RP(s) get type-1 EA")
+        print("(enterpriseAttestation must also be enabled by the managed platform)")
+
+
+def _org_attestation(m):
+    """`{installed, chain_unusable, chain_sha256?}` from an ATT_STATE answer. The
+    device hashes only a chain it reads back whole (vendor.rs `att_state`), so an
+    installed key without a hash has a chain enterprise attestation cannot use."""
+    installed = bool(m.get(1))
+    chain = m.get(2) if installed else None
+    att = {"installed": installed, "chain_unusable": installed and not chain}
+    if chain:
+        att["chain_sha256"] = chain.hex()
+    return att
+
+
 def att_status(args):
     from .backup import _vendor
     from .common import connect_fido
@@ -226,7 +310,15 @@ def att_status(args):
     st, m = _vendor(dev, cid, {1: ATT_STATE})
     if st != 0:
         die(f"status failed: {st:#x}")
-    if m[1]:
-        print(f"org attestation : installed\nchain hash      : {m[2].hex()}")
-    else:
+    att = _org_attestation(m)
+    if not att["installed"]:
         print("org attestation : not installed (self-signed device cert in use)")
+    elif not att["chain_unusable"]:
+        print(f"org attestation : installed\nchain hash      : {att['chain_sha256']}")
+    else:
+        print("org attestation : installed\n"
+              f"chain           : missing, unreadable or over the {ATT_CHAIN_MAX}-byte cap\n"
+              "EA fallback     : device certificate, no `ep` flag (registrations fail while\n"
+              "                  the chain is unreadable, and on bcdDevice < 0x0A6A)\n"
+              "repair          : re-import key and chain with `rsk fido attestation import`,\n"
+              "                  or drop the key with `rsk fido attestation clear`")

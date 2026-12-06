@@ -1,6 +1,22 @@
 [workspace]
 resolver = "2"
-members = ["firmware", "rsk-wipe", "crates/rsk-sdk", "crates/rsk-fs", "crates/rsk-usb", "crates/rsk-crypto", "crates/rsk-fido", "crates/rsk-openpgp", "crates/rsk-rsa-asm", "crates/rsk-ec", "crates/rsk-sha512", "crates/rsk-mgmt", "crates/rsk-oath", "crates/rsk-otp", "crates/rsk-piv", "crates/rsk-rescue", "crates/rsk-vendor", "crates/rsk-device", "crates/rsk-display", "crates/rsk-store", "crates/rsk-led", "crates/rsk-ui", "crates/rsk-bip39", "crates/rsk-slip39", "crates/rsk-mldsa", "crates/rsk-bench"]
+members = ["firmware", "firmware/trustzone/nonsecure", "rsk-wipe", "crates/rsk-sdk", "crates/rsk-fs", "crates/rsk-usb", "crates/rsk-crypto", "crates/rsk-fido", "crates/rsk-openpgp", "crates/rsk-rsa", "crates/rsk-ec", "crates/rsk-sha512", "crates/rsk-sha256", "crates/rsk-devconf", "crates/rsk-mgmt", "crates/rsk-oath", "crates/rsk-otp", "crates/rsk-piv", "crates/rsk-x509", "crates/rsk-rescue", "crates/rsk-vendor", "crates/rsk-device", "crates/rsk-display", "crates/rsk-store", "crates/rsk-led", "crates/rsk-phy", "crates/rsk-ui", "crates/rsk-bip39", "crates/rsk-slip39", "crates/rsk-mldsa", "crates/rsk-bench", "crates/rsk-secret"]
+
+default-members = ["firmware", "rsk-wipe", "crates/*"]
+
+# One lint policy for every member, each opting in with `[lints] workspace = true`.
+# Kani proofs and cargo-llvm-cov instrumentation use explicit cfg names.
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)", "cfg(coverage)"] }
+# Lifted only at the roots of `firmware`, `firmware-ns`, `rsk-wipe` and `rsk-rsa` (docs/unsafe.md).
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+# The clippy.toml bans: a bare wipe or a `Zeroizing` anywhere is an error, and a
+# site that must keep one says why in an `#[expect(..., reason = ...)]`.
+disallowed_methods = "deny"
+disallowed_types = "deny"
 
 # Embassy crates are versioned together; pin them all to the same git source so
 # they stay mutually compatible. We track `branch = "main"`, not a crates.io
@@ -15,7 +31,7 @@ members = ["firmware", "rsk-wipe", "crates/rsk-sdk", "crates/rsk-fs", "crates/rs
 embassy-executor = { git = "https://github.com/embassy-rs/embassy", branch = "main" }
 embassy-rp = { git = "https://github.com/embassy-rs/embassy", branch = "main" }
 embassy-time = { git = "https://github.com/embassy-rs/embassy", branch = "main" }
-embassy-usb = { git = "https://github.com/embassy-rs/embassy", branch = "main" }
+embassy-usb = { git = "https://github.com/embassy-rs/embassy", branch = "main", default-features = false }
 embassy-futures = { git = "https://github.com/embassy-rs/embassy", branch = "main" }
 embassy-embedded-hal = { git = "https://github.com/embassy-rs/embassy", branch = "main" }
 embassy-sync = { git = "https://github.com/embassy-rs/embassy", branch = "main" }
@@ -28,12 +44,16 @@ rsk-usb = { path = "crates/rsk-usb" }
 rsk-crypto = { path = "crates/rsk-crypto" }
 rsk-fido = { path = "crates/rsk-fido" }
 rsk-openpgp = { path = "crates/rsk-openpgp" }
-rsk-rsa-asm = { path = "crates/rsk-rsa-asm" }
+rsk-rsa = { path = "crates/rsk-rsa" }
 rsk-ec = { path = "crates/rsk-ec" }
+rsk-x509 = { path = "crates/rsk-x509" }
 # Fast byte-identical SHA-512/384 for the Cortex-M33 — a compact rolled
 # compression that fits the XIP cache, replacing `sha2`'s ~28 KB unrolled soft
 # backend on the FIDO key-derivation ratchet without changing any credential key.
 rsk-sha512 = { path = "crates/rsk-sha512" }
+# Isolate SHA-256 compression optimization from the applet code working set.
+rsk-sha256 = { path = "crates/rsk-sha256" }
+rsk-devconf = { path = "crates/rsk-devconf" }
 rsk-mgmt = { path = "crates/rsk-mgmt" }
 rsk-oath = { path = "crates/rsk-oath" }
 rsk-otp = { path = "crates/rsk-otp" }
@@ -48,6 +68,10 @@ rsk-display = { path = "crates/rsk-display" }
 # The two-partition sequential-storage backend the device runs.
 rsk-store = { path = "crates/rsk-store" }
 rsk-led = { path = "crates/rsk-led" }
+# The `EF_PHY` TLV record — USB identity, LED wiring, the interface mask. Shared
+# by the rescue and FIDO applets, rsk-device, rsk-display and the boot path; it
+# lived inside rsk-rescue and was the one applet→applet edge FIDO still took.
+rsk-phy = { path = "crates/rsk-phy" }
 rsk-ui = { path = "crates/rsk-ui" }
 # On-device BIP-39 encode for the trusted-display recovery-phrase screen (display-gated).
 rsk-bip39 = { path = "crates/rsk-bip39" }
@@ -61,16 +85,15 @@ rsk-mldsa = { path = "crates/rsk-mldsa" }
 # firmware `bench` feature (a debug/measurement build, never shipped). Host-tested
 # + Kani-proved; the device computes the summary so the reported number is gated.
 rsk-bench = { path = "crates/rsk-bench" }
-# Trusted-display driver stack — compiled ONLY into the `display` firmware flavor
-# (and rsk-ui's host tests), never the standard key (all `dep:`-gated). embedded-
-# graphics: no_std 2D text/primitives + the `DrawTarget` trait the renderer is
-# generic over; mipidsi: the ST7789 panel driver (blocking, direct-draw, no
-# framebuffer; keep its default `batch` feature for fast fills); embedded-hal-bus:
-# `ExclusiveDevice`, to present embassy-rp's SPI bus as the `SpiDevice` mipidsi
-# wants (its `std` default off for no_std).
+# Key-grade bytes in a type that wipes itself — the bottom of the crate graph, so
+# every crate that holds a secret, the algorithm crates included, can name it.
+rsk-secret = { path = "crates/rsk-secret" }
+# The display flavor and rsk-ui's host tests share the no_std drawing traits;
+# the standard key never compiles the optional renderer.
 embedded-graphics = { version = "0.8", default-features = false }
-mipidsi = { version = "0.10" }
-embedded-hal-bus = { version = "0.3", default-features = false }
+# Keyed 128-bit damage tags stop untrusted display text from choosing a tile-hash
+# collision. SipHash is small, no_std, and already present in Cargo.lock.
+siphasher = { version = "1.0", default-features = false }
 minicbor = { version = "2.2", default-features = false }
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "arithmetic", "ecdh"] }
 # Additional FIDO2 signing curves; same 0.14 RustCrypto ecosystem as p256.
@@ -81,7 +104,9 @@ k256 = { version = "0.14", default-features = false, features = ["ecdsa", "arith
 # (no stable release yet), but their ecdsa/elliptic-curve/primeorder deps resolve to
 # the SAME stable 0.14 line as the NIST curves above — one EC generation, no
 # duplication. The looped crypto-bigint field backend is picked in .cargo/config
-# (`bp*_backend="bigint"`) — smaller than fiat, and brainpool is not a hot path.
+# (`bp*_backend="bigint"`) — its compact field kernels fit the RP2350 XIP cache.
+# Already used by the curve crates; exposes their canonical Jacobian coefficient.
+primeorder = { version = "0.14", default-features = false }
 bp256 = { version = "=0.14.0-rc.15", default-features = false, features = ["ecdsa", "arithmetic", "sha256"] }
 bp384 = { version = "=0.14.0-rc.15", default-features = false, features = ["ecdsa", "arithmetic", "sha384"] }
 # ecdsa 0.17 / elliptic-curve 0.14: the single EC generation shared by every curve.
@@ -90,10 +115,10 @@ bp384 = { version = "=0.14.0-rc.15", default-features = false, features = ["ecds
 ecdsa = { version = "0.17", default-features = false, features = ["algorithm"] }
 elliptic-curve = { version = "0.14", default-features = false, features = ["ecdh", "arithmetic", "sec1"] }
 # EdDSA (Ed25519) — OKP key, deterministic 64-byte signature.
-ed25519-dalek = { version = "2", default-features = false, features = ["zeroize"] }
-# X25519 ECDH for OpenPGP Cv25519. Same curve25519-dalek 4 backend as
+ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize"] }
+# X25519 ECDH for OpenPGP Cv25519. Same curve25519-dalek 5 backend as
 # ed25519-dalek, so no version split. The bare `x25519()` needs no extra feature.
-x25519-dalek = { version = "2", default-features = false }
+x25519-dalek = { version = "3", default-features = false }
 
 # PQC. ml-kem = ML-KEM (FIPS 203) encapsulation, scaffolding for a future PQC
 # PIN/UV protocol. no_std, no alloc, pure Rust. (ML-DSA signatures are the
@@ -102,35 +127,32 @@ ml-kem = { version = "0.3.2", default-features = false, features = ["zeroize"] }
 
 # RustCrypto (no_std). Pinned together; bump as a set.
 # SHA-1 is for the YKOATH HOTP/TOTP PRF only (RFC 4226 mandates HMAC-SHA1).
-sha1 = { version = "0.10", default-features = false }
-sha2 = { version = "0.10", default-features = false }
-# The digest 0.10 core_api surface `rsk-sha512` implements its Sha512/Sha384
-# cores on (same resolved 0.10.7 sha2/hmac/hkdf already pin — no new version).
-digest = { version = "0.10", default-features = false, features = ["core-api"] }
-hmac = { version = "0.12", default-features = false }
+sha1 = { version = "0.11", default-features = false }
+sha2 = { version = "0.11", default-features = false }
+# The block API shared by the local SHA cores and every RustCrypto hash/MAC.
+digest = { version = "0.11", default-features = false, features = ["block-api"] }
+hmac = { version = "0.13", default-features = false }
 # RFC 6979 deterministic ECDSA nonces — already in the tree transitively via
 # `ecdsa`; a direct dep so `ec.rs` can derive `k` itself and swap the crate's
 # generic `k·G` for the fixed-base comb while keeping byte-identical signatures.
 rfc6979 = { version = "0.6", default-features = false }
-hkdf = { version = "0.12", default-features = false }
+hkdf = { version = "0.13", default-features = false }
 # `zeroize` wipes the expanded round keys when a cipher instance drops.
-aes = { version = "0.8", default-features = false, features = ["zeroize"] }
+aes = { version = "0.9.4", default-features = false, features = ["zeroize"] }
 # 3DES for the legacy PIV management-key algorithm only; default is AES-192.
-des = { version = "0.8", default-features = false, features = ["zeroize"] }
-cbc = { version = "0.1", default-features = false, features = ["block-padding"] }
-cfb-mode = { version = "0.8", default-features = false }
-aes-gcm = { version = "0.10", default-features = false, features = ["aes"] }
-chacha20poly1305 = { version = "0.10", default-features = false }
+des = { version = "0.9", default-features = false, features = ["zeroize"] }
+cbc = { version = "0.2.1", default-features = false, features = ["block-padding"] }
+cfb-mode = { version = "0.9.1", default-features = false }
+aes-gcm = { version = "0.11.1", default-features = false, features = ["aes"] }
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["zeroize"] }
 zeroize = { version = "1", default-features = false }
-# RSA for the OpenPGP applet. no_std but needs `alloc` (firmware provides
-# a heap). PKCS#1 v1.5 sign/decrypt + from_p_q import; we pass our own RNG.
-# `hazmat` exposes the blinded raw private op (`rsa_decrypt_and_check`) that PIV
-# GENERAL AUTHENTICATE needs — the host supplies pre-padded messages.
-rsa = { version = "0.9", default-features = false, features = ["hazmat"] }
-# num-bigint-dig is rsa's bignum (re-exported as `rsa::BigUint`). On-card RSA
-# keygen drives `prime::probably_prime` directly so the prime search can yield
-# between candidates (the CCID keepalive). Features match rsa's own selection.
-num-bigint-dig = { version = "0.8.6", default-features = false, features = ["i128", "prime", "zeroize"] }
+# RSA key assembly and the cancellable Lucas test use this arithmetic.
+# The library's prime tests are independent host-test oracles only.
+num-bigint-dig = { version = "0.8.6", default-features = false, features = ["i128", "zeroize"] }
+# `Integer::lcm` / `is_even` over that bignum: num-bigint-dig implements the
+# trait for `BigUint` but does not re-export it, so naming it needs the crate.
+# Already in the tree — it is num-bigint-dig's own dependency.
+num-integer = { version = "0.1", default-features = false }
 
 [profile.release]
 codegen-units = 1
@@ -156,16 +178,39 @@ opt-level = 3
 [profile.release.package.rsk-sha512]
 opt-level = "s"
 
+# The display renderer is a pixel-generation hot path. Keep it speed-optimized;
+# its retained scene prevents the larger loops from multiplying across bands.
+[profile.release.package.rsk-ui]
+opt-level = 3
+
+[profile.release.package.rsk-display]
+opt-level = 3
+
 [profile.dev]
 opt-level = "s"    # embassy/HAL needs some opt even in dev to fit/behave
 
-# Vendored sequential-storage 8.0.0 carrying ONE local change: the map iterator
-# (`MapItemIter::next`) warms the key-pointer cache from the full-store scan the
-# boot already runs, so the first credential enumeration after a power-cycle is
-# O(1) per key instead of a cold backward ring-scan (~9 s at 256 passkeys). The
-# diff — plus its completion-gate that keeps a torn walk from caching a stale
-# pointer — is in third_party/sequential-storage.patch. This is the flash KV store
-# that holds every sealed secret, so the fork is deliberately kept to that one
-# documented function; upstream tracks the idea in tweedegolf/sequential-storage#105.
+# Vendored sequential-storage 8.0.0 carrying local changes confined to
+# `src/map.rs`; third_party/sequential-storage.patch enumerates them and is the
+# record. The headline: the map iterator (`MapItemIter::next`) warms the
+# key-pointer cache from the full-store scan the boot already runs, so the first
+# credential enumeration after a power-cycle is O(1) per key instead of a cold
+# backward ring-scan (~9 s at 256 passkeys). The rest harden that walk's
+# completion gate against a flash read fault and fix an upstream torn-remove
+# rollback. This is the flash KV store that holds every sealed secret, so the
+# fork is deliberately kept that narrow — one file, and the patch says which
+# functions; upstream tracks the idea in tweedegolf/sequential-storage#105.
+# P-384 keeps its existing RustCrypto types and validation; only 32-bit field
+# products use the local CIOS kernel (provenance: third_party/p384.patch).
 [patch.crates-io]
+crypto-bigint = { path = "third_party/crypto-bigint" }
+p256 = { path = "third_party/p256" }
+p384 = { path = "third_party/p384" }
 sequential-storage = { path = "third_party/sequential-storage" }
+
+# Optimize only the software SHA-256 core, keeping applet code compact.
+[profile.release.package.rsk-sha256]
+opt-level = 3
+
+# Journal replay and authenticated lookups run on every card operation.
+[profile.release.package.rsk-store]
+opt-level = 3

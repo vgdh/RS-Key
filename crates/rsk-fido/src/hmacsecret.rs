@@ -9,7 +9,7 @@
 //! published, so the platform must have fetched it first.
 
 use minicbor::Decoder;
-use zeroize::Zeroize;
+use rsk_secret::Secret;
 
 use rsk_crypto::hmac_sha256;
 use rsk_crypto::pinproto::{self, IV_SIZE, PinProto};
@@ -52,6 +52,10 @@ pub struct HmacSecretReq<'a> {
     pub salt_auth: Option<&'a [u8]>,
     pub proto: u64,
     pub present: bool,
+    /// Whether key `0x01` was sent at all. The coordinates default to zero, which
+    /// is not a point, so absence would otherwise surface as INVALID_PARAMETER out
+    /// of the ECDH — the oracle calls it MISSING_PARAMETER.
+    pub peer_present: bool,
 }
 
 impl Default for HmacSecretReq<'_> {
@@ -63,6 +67,7 @@ impl Default for HmacSecretReq<'_> {
             salt_auth: None,
             proto: 1,
             present: false,
+            peer_present: false,
         }
     }
 }
@@ -82,10 +87,30 @@ pub fn parse<'a>(d: &mut Decoder<'a>) -> Result<HmacSecretReq<'a>, CtapError> {
         present: true,
         ..Default::default()
     };
+    // A value with no sub-fields in it asks for no evaluation, and the oracle treats
+    // it as if the extension had not been sent: no missing-parameter, no up-refusal,
+    // the ceremony completes. That was measured on a BOOLEAN and written here as
+    // "a non-map", which is wider than the reference: a YubiKey 5.8.0 accepts only a
+    // map or a boolean and answers CBOR_UNEXPECTED_TYPE to an int, a negative int, a
+    // text string, a byte string or an array — identically for `hmac-secret` and
+    // `hmac-secret-mc`. An INDEFINITE-length map is a third case and stays
+    // `def_map`'s INVALID_CBOR.
+    match cbor(d.datatype())? {
+        minicbor::data::Type::Bool => {
+            skip_value(d)?;
+            return Ok(HmacSecretReq::default());
+        }
+        minicbor::data::Type::Map | minicbor::data::Type::MapIndef => {}
+        _ => return Err(CtapError::CborUnexpectedType),
+    }
     let m = def_map(d)?;
+    if m == 0 {
+        return Ok(HmacSecretReq::default());
+    }
     for _ in 0..m {
         match cbor(d.u32())? {
             0x01 => {
+                req.peer_present = true;
                 let km = def_map(d)?;
                 for _ in 0..km {
                     match cbor(d.i32())? {
@@ -125,6 +150,9 @@ pub fn eval<R: Rng>(
     let proto = PinProto::from_u64(req.proto).ok_or(CtapError::InvalidParameter)?;
     // The callers judge absence first so it lands ahead of their own extension
     // rules (§12.5's up-refusal, hmac-secret-mc's flag); this keeps `eval` total.
+    if !req.peer_present {
+        return Err(CtapError::MissingParameter);
+    }
     let salt_enc = req.salt_enc.ok_or(CtapError::MissingParameter)?;
     let salt_auth = req.salt_auth.ok_or(CtapError::MissingParameter)?;
     // Both lengths before the MAC: cheap refusal on unauthenticated input, leaking
@@ -136,14 +164,20 @@ pub fn eval<R: Rng>(
         return Err(CtapError::InvalidLength);
     }
 
-    let mut shared = [0u8; 64];
-    let slen = pinproto::ecdh(proto, ephemeral, &req.peer_x, &req.peer_y, &mut shared)
-        .map_err(|_| CtapError::InvalidParameter)?;
+    let mut shared = Secret::<[u8; 64]>::zeroed();
+    let slen = pinproto::ecdh(
+        proto,
+        ephemeral,
+        &req.peer_x,
+        &req.peer_y,
+        shared.expose_mut(),
+    )
+    .map_err(|_| CtapError::InvalidParameter)?;
 
     // §12.5: "Authenticator calls verify(shared secret, saltEnc, saltAuth) — if the
     // verification fails, return CTAP2_ERR_PIN_AUTH_INVALID."
-    if !pinproto::verify(proto, &shared[..slen], salt_enc, salt_auth) {
-        shared.zeroize();
+    if !pinproto::verify(proto, &shared.expose()[..slen], salt_enc, salt_auth) {
+        shared.wipe();
         return Err(CtapError::PinAuthInvalid);
     }
 
@@ -153,39 +187,50 @@ pub fn eval<R: Rng>(
     // is refused — after the MAC, exactly as §12.5 orders it.
     let n_salt = salt_enc.len() - proto.iv_overhead();
     if n_salt != 32 && n_salt != 64 {
-        shared.zeroize();
+        shared.wipe();
         return Err(CtapError::InvalidParameter);
     }
 
-    let mut salt_dec = [0u8; 64];
-    let r = pinproto::decrypt(proto, &shared[..slen], salt_enc, &mut salt_dec);
+    let mut salt_dec = Secret::<[u8; 64]>::zeroed();
+    let r = pinproto::decrypt(
+        proto,
+        &shared.expose()[..slen],
+        salt_enc,
+        salt_dec.expose_mut(),
+    );
     if r.is_err() {
-        shared.zeroize();
+        shared.wipe();
         return Err(CtapError::InvalidParameter);
     }
 
     let mut cred_random = derive_hmac_key(seed, cred_id);
     let crd: &[u8] = if uv {
-        &cred_random[32..]
+        &cred_random.expose()[32..]
     } else {
-        &cred_random[..32]
+        &cred_random.expose()[..32]
     };
-    let mut out1 = [0u8; 64];
-    out1[..32].copy_from_slice(&hmac_sha256(crd, &salt_dec[..32]));
+    let mut out1 = Secret::<[u8; 64]>::zeroed();
+    out1.expose_mut()[..32].copy_from_slice(&hmac_sha256(crd, &salt_dec.expose()[..32]));
     if n_salt == 64 {
-        let h2 = hmac_sha256(crd, &salt_dec[32..64]);
-        out1[32..64].copy_from_slice(&h2);
+        let h2 = hmac_sha256(crd, &salt_dec.expose()[32..64]);
+        out1.expose_mut()[32..64].copy_from_slice(&h2);
     }
 
     let mut iv = [0u8; IV_SIZE];
     rng.fill(&mut iv);
-    let nout = pinproto::encrypt(proto, &shared[..slen], &iv, &out1[..n_salt], out)
-        .map_err(|_| CtapError::Other)?;
+    let nout = pinproto::encrypt(
+        proto,
+        &shared.expose()[..slen],
+        &iv,
+        &out1.expose()[..n_salt],
+        out,
+    )
+    .map_err(|_| CtapError::Other)?;
 
-    shared.zeroize();
-    salt_dec.zeroize();
-    cred_random.zeroize();
-    out1.zeroize();
+    shared.wipe();
+    salt_dec.wipe();
+    cred_random.wipe();
+    out1.wipe();
     Ok(nout)
 }
 

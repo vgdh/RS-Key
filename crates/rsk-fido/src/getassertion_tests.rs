@@ -5,6 +5,7 @@ use super::*;
 use crate::consts::{ALG_ES256, EF_ALWAYS_UV};
 use crate::makecredential::make_credential;
 use crate::seed::ensure_seed;
+use crate::test_pins::PIN;
 use minicbor::Decoder;
 use p256::Sec1Point;
 use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier};
@@ -12,6 +13,15 @@ use rsk_crypto::Device;
 use rsk_crypto::pinproto::PinProto;
 use rsk_fs::Fs;
 use rsk_fs::storage::ram::RamStorage;
+
+#[path = "getassertion_walk_tests.rs"]
+mod walk;
+
+#[path = "getassertion_mutation_tests.rs"]
+mod mutation;
+
+#[path = "getassertion_discovery_tests.rs"]
+mod discovery;
 
 struct SeqRng(u64);
 impl Rng for SeqRng {
@@ -33,6 +43,7 @@ fn dev() -> Device<'static> {
         serial_hash: &[0xAB; 32],
         serial_id: &[1, 2, 3, 4, 5, 6, 7, 8],
         otp_key: None,
+        latched: false,
     }
 }
 
@@ -131,7 +142,7 @@ fn verify_assertion(resp: &[u8], x: &[u8; 32], y: &[u8; 32]) -> usize {
 
 /// Arm a PIN + live token (GA permission) over an already-seeded device.
 /// The seed stays plain — PIN ops never wrap it.
-fn arm_pin(fs: &mut Fs<RamStorage>, state: &mut crate::FidoState) -> [u8; 32] {
+fn arm_pin<S: rsk_fs::Storage>(fs: &mut Fs<S>, state: &mut crate::FidoState) -> [u8; 32] {
     let mut pin_file = [0u8; 35];
     pin_file[0] = 8;
     pin_file[1] = 4;
@@ -347,6 +358,105 @@ fn assertion_no_match_spends_token_permissions_except_lbw() {
     );
 }
 
+/// A presence source that answers what it was built with.
+struct Answer(crate::Presence);
+impl crate::UserPresence for Answer {
+    fn request(&mut self, _confirm: crate::Confirm<'_>) -> crate::Presence {
+        self.0
+    }
+}
+
+/// The three ways a user-presence test fails, and the status each answers.
+const REFUSALS: [(crate::Presence, CtapError); 3] = [
+    (crate::Presence::Declined, CtapError::OperationDenied),
+    (crate::Presence::Timeout, CtapError::OperationDenied),
+    (crate::Presence::Cancelled, CtapError::KeepAliveCancel),
+];
+
+// CTAP 2.1 §6.5.5.7 spends the token once the user-presence test SUCCEEDS, so a
+// refused touch -- declined, timed out or cancelled -- spends nothing, on the
+// matched path and on the no-match one: the same token can retry the ceremony.
+#[test]
+fn a_refused_touch_leaves_the_token_unspent() {
+    for (answer, status) in REFUSALS {
+        for matched in [true, false] {
+            let (mut fs, mut rng) = setup();
+            let mut state = crate::FidoState::new();
+            let mut out = [0u8; 1024];
+            let cred_id = {
+                let mut presence = crate::AlwaysConfirm;
+                let mut ctx = Ctx {
+                    presence: &mut presence,
+                    dev: dev(),
+                    fs: &mut fs,
+                    rng: &mut rng,
+                    state: &mut state,
+                    now_ms: 10,
+                };
+                let n = make_credential(&mut ctx, &mc_request(false), &mut out).unwrap();
+                parse_mc(&out[..n]).0
+            };
+            let token = arm_pin(&mut fs, &mut state);
+            let armed = PERM_GA | crate::state::PERM_ACFG | crate::state::PERM_LBW;
+            state.paut.permissions = armed;
+            let mut param = [0u8; 32];
+            let plen = rsk_crypto::pinproto::authenticate(PinProto::Two, &token, &CDH, &mut param)
+                .unwrap();
+            let allow = if matched {
+                cred_id
+            } else {
+                std::vec![0x77u8; 42]
+            };
+            let req = ga_request_pin(&allow, &param[..plen], 2);
+            let mut o = [0u8; 1024];
+            let got = {
+                let mut presence = Answer(answer);
+                let mut ctx = Ctx {
+                    presence: &mut presence,
+                    dev: dev(),
+                    fs: &mut fs,
+                    rng: &mut rng,
+                    state: &mut state,
+                    now_ms: 20,
+                };
+                get_assertion(&mut ctx, &req, &mut o)
+            };
+            let case = if matched { "matched" } else { "no match" };
+            assert_eq!(got, Err(status), "{answer:?}, {case}");
+            assert_eq!(state.paut.permissions, armed, "{answer:?}, {case}");
+            assert!(state.user_verified(), "{answer:?}, {case}");
+        }
+    }
+}
+
+// The zero-length pinUvAuthParam probe takes a touch of its own (§6.2.2 step 1)
+// and is not a user-presence test in §6.5.5.7's sense: a live token survives it.
+#[test]
+fn the_selection_probe_touch_leaves_the_token_unspent() {
+    let (mut fs, mut rng) = setup();
+    let mut state = crate::FidoState::new();
+    let _token = arm_pin(&mut fs, &mut state);
+    let armed = PERM_GA | crate::state::PERM_ACFG | crate::state::PERM_LBW;
+    state.paut.permissions = armed;
+    let req = ga_request_pin(&[0x77u8; 42], &[], 2);
+    let mut o = [0u8; 1024];
+    let mut presence = crate::AlwaysConfirm;
+    let mut ctx = Ctx {
+        presence: &mut presence,
+        dev: dev(),
+        fs: &mut fs,
+        rng: &mut rng,
+        state: &mut state,
+        now_ms: 20,
+    };
+    assert_eq!(
+        get_assertion(&mut ctx, &req, &mut o),
+        Err(CtapError::PinInvalid)
+    );
+    assert_eq!(state.paut.permissions, armed);
+    assert!(state.user_verified());
+}
+
 #[test]
 fn unscoped_pin_token_binds_rpid_on_first_getassertion() {
     // A GA-capable token minted without an rpId (legacy getPinToken) must bind
@@ -375,7 +485,7 @@ fn unscoped_pin_token_binds_rpid_on_first_getassertion() {
     {
         let req = ga_request_pin(&cred_id, &param[..plen], 2);
         let mut o = [0u8; 1024];
-        let mut presence = crate::AlwaysConfirm;
+        let mut presence = Decline;
         let mut ctx = Ctx {
             presence: &mut presence,
             dev: dev(),
@@ -384,12 +494,18 @@ fn unscoped_pin_token_binds_rpid_on_first_getassertion() {
             state: &mut state,
             now_ms: 20,
         };
-        get_assertion(&mut ctx, &req, &mut o).unwrap();
+        assert_eq!(
+            get_assertion(&mut ctx, &req, &mut o),
+            Err(CtapError::OperationDenied)
+        );
     }
     assert!(
         state.paut.has_rp_id,
         "unscoped token must bind on first use"
     );
+    assert!(state.user_verified(), "a declined touch must leave UV live");
+    assert_eq!(state.paut.permissions, PERM_GA);
+    assert_eq!(state.paut.rp_id_hash, sha256(b"example.com"));
     // A second GA for a DIFFERENT rpId is rejected before credential lookup.
     let mut buf = [0u8; 512];
     let m = {
@@ -416,6 +532,14 @@ fn unscoped_pin_token_binds_rpid_on_first_getassertion() {
         CtapError::PinAuthInvalid,
         "a token bound to example.com must reject other.example"
     );
+    assert!(ctx.state.user_verified());
+    assert_eq!(ctx.state.paut.permissions, PERM_GA);
+    get_assertion(
+        &mut ctx,
+        &ga_request_pin(&cred_id, &param[..plen], 2),
+        &mut o,
+    )
+    .expect("the same live token must still authorize its bound RP");
 }
 
 #[test]
@@ -479,6 +603,7 @@ fn ga_request(allow: Option<&[u8]>) -> std::vec::Vec<u8> {
 
 fn setup() -> (Fs<RamStorage>, SeqRng) {
     let mut fs = Fs::new(RamStorage::new());
+    crate::tests::uv_optional(&mut fs);
     let mut rng = SeqRng(1);
     ensure_seed(&dev(), &mut fs, &mut rng).unwrap();
     (fs, rng)
@@ -517,7 +642,11 @@ fn ga_request_up(allow: &[u8], up: bool) -> std::vec::Vec<u8> {
     buf[..n].to_vec()
 }
 
-fn register_non_resident(fs: &mut Fs<RamStorage>, rng: &mut SeqRng) -> std::vec::Vec<u8> {
+fn register_non_resident<S: rsk_fs::Storage>(
+    fs: &mut Fs<S>,
+    rng: &mut SeqRng,
+) -> std::vec::Vec<u8> {
+    crate::tests::uv_optional(fs);
     let mut out = [0u8; 1024];
     let mut state = crate::FidoState::new();
     let mut presence = crate::AlwaysConfirm;
@@ -612,14 +741,15 @@ fn silent_assertions_cannot_flush_the_audit_journal() {
         crate::journal::append(&mut ctx, crate::journal::EV_BACKUP_EXPORT, 0, &[]);
         for _ in 0..crate::consts::AUDIT_RING_SLOTS + 2 {
             get_assertion(&mut ctx, &silent, &mut out).unwrap();
+            *ctx.state = crate::FidoState::new();
         }
         get_assertion(&mut ctx, &gestured, &mut out).unwrap();
     }
 
-    let (_, m) = crate::journal::chain_head(&dev(), &mut fs);
+    let (_, m) = crate::journal::chain_head(&dev(), &mut fs).unwrap();
     assert_eq!(m.start, 0, "nothing evicted from the window");
-    // BOOT, BACKUP_EXPORT, the coalesced silent run, the gestured assertion.
-    assert_eq!(m.seq_next, 4);
+    // The gestured assertion starts a new cycle after the rebooted silent run.
+    assert_eq!(m.seq_next, 5);
     let mut seen = std::vec::Vec::new();
     crate::journal::for_each_event(&dev(), &mut fs, |e| {
         seen.push(e.event);
@@ -728,8 +858,8 @@ impl crate::UserPresence for UvPad {
         if let Some(o) = self.outcome {
             return o;
         }
-        out[..4].copy_from_slice(b"1234");
-        crate::PinEntry::Entered(4)
+        out[..PIN.len()].copy_from_slice(PIN);
+        crate::PinEntry::Entered(PIN.len())
     }
 }
 
@@ -806,11 +936,91 @@ fn uv_option_without_builtin_uv_is_invalid_option() {
     );
 }
 
+/// A presence backend whose PIN pad must never be reached: built-in UV exists,
+/// and opening it is the defect under test.
+struct UvPadNeverOpened;
+impl crate::UserPresence for UvPadNeverOpened {
+    fn request(&mut self, _c: crate::Confirm<'_>) -> crate::Presence {
+        crate::Presence::Confirmed
+    }
+    fn uv_available(&self) -> bool {
+        true
+    }
+    fn collect_pin(&mut self, _min: usize, _out: &mut [u8]) -> crate::PinEntry {
+        panic!("a silent up:false pre-flight opened the on-screen PIN pad");
+    }
+}
+
+/// `options: {up: false, uv: true}` with no token — a silent pre-flight. With no
+/// `allowList`, this is byte-for-byte what OpenSSH's `key_lookup` sends.
+fn ga_request_up_false_uv(allow: Option<&[u8]>) -> std::vec::Vec<u8> {
+    let mut buf = [0u8; 512];
+    let n = {
+        let mut e = Encoder::new(Cursor::new(&mut buf[..]));
+        e.map(if allow.is_some() { 4 } else { 3 }).unwrap();
+        e.u8(1).unwrap().str("example.com").unwrap();
+        e.u8(2).unwrap().bytes(&CDH).unwrap();
+        if let Some(id) = allow {
+            e.u8(3).unwrap().array(1).unwrap().map(2).unwrap();
+            e.str("type").unwrap().str("public-key").unwrap();
+            e.str("id").unwrap().bytes(id).unwrap();
+        }
+        // Canonical order: both keys are two bytes, and "up" sorts before "uv".
+        e.u8(5).unwrap().map(2).unwrap();
+        e.str("up").unwrap().bool(false).unwrap();
+        e.str("uv").unwrap().bool(true).unwrap();
+        e.writer().position()
+    };
+    buf[..n].to_vec()
+}
+
+/// Issue #107. `up:false` is how a client asks whether a credential exists without
+/// involving the user; built-in UV here is a modal PIN entry on the panel. Running
+/// one for the other turned a silent probe into a ceremony nobody asked for:
+/// OpenSSH's `key_lookup` sends exactly this pair before enrolling a resident key,
+/// so `ssh-keygen -t ed25519-sk -O resident` opened the pad, libfido2 gave up with
+/// FIDO_ERR_RX, and a display board sat on its screen until it was reset.
+///
+/// The answer it must get is NO_CREDENTIALS: `sk_enroll` continues only for that
+/// one value (`sk-usbhid.c`), so refusing the pair instead would have swapped a
+/// wedge for a fast failure and left `-O resident` broken.
+#[test]
+fn a_silent_preflight_never_opens_the_builtin_uv_pad() {
+    let (mut fs, mut rng) = setup();
+    let cred_id = register_non_resident(&mut fs, &mut rng);
+    let mut state = crate::FidoState::new();
+    arm_pin(&mut fs, &mut state);
+    let mut out = [0u8; 1024];
+    let mut presence = UvPadNeverOpened;
+    let mut ctx = Ctx {
+        presence: &mut presence,
+        dev: dev(),
+        fs: &mut fs,
+        rng: &mut rng,
+        state: &mut state,
+        now_ms: 0,
+    };
+    // OpenSSH's shape: no allowList, and this rp holds no discoverable credential.
+    assert_eq!(
+        get_assertion(&mut ctx, &ga_request_up_false_uv(None), &mut out).unwrap_err(),
+        CtapError::NoCredentials,
+    );
+    // And where the probe DOES find one, it is served without user verification —
+    // the flag says so, which is the part that must not lie.
+    let n = get_assertion(&mut ctx, &ga_request_up_false_uv(Some(&cred_id)), &mut out).unwrap();
+    let ad = assertion_auth_data(&out[..n]);
+    assert_eq!(
+        ad[32] & FLAG_UV,
+        0,
+        "no UV was performed, so the flag must be 0"
+    );
+}
+
 #[test]
 fn uv_option_runs_builtin_uv_and_supplies_user_presence() {
     let (mut fs, mut rng) = setup();
     let cred_id = register_non_resident(&mut fs, &mut rng);
-    crate::clientpin::store_local_pin(&dev(), &mut fs, b"1234").unwrap();
+    crate::clientpin::store_local_pin(&dev(), &mut fs, PIN).unwrap();
     let mut state = crate::FidoState::new();
     // §6.2.2 step 6.2: with the pad configured, uv:true is honored — the PIN is
     // typed on the device. Step 8: that ceremony IS the evidence of user
@@ -841,7 +1051,7 @@ fn uv_option_runs_builtin_uv_and_supplies_user_presence() {
 fn builtin_uv_decline_is_operation_denied() {
     let (mut fs, mut rng) = setup();
     let cred_id = register_non_resident(&mut fs, &mut rng);
-    crate::clientpin::store_local_pin(&dev(), &mut fs, b"1234").unwrap();
+    crate::clientpin::store_local_pin(&dev(), &mut fs, PIN).unwrap();
     let mut state = crate::FidoState::new();
     // The one deliberate divergence from §6.2.2 step 6.2's error ladder: a Deny on
     // the pad stays OPERATION_DENIED. PUAT_REQUIRED would send the platform off to
@@ -866,7 +1076,7 @@ fn builtin_uv_decline_is_operation_denied() {
 fn always_uv_upgrades_a_tokenless_request_to_builtin_uv() {
     let (mut fs, mut rng) = setup();
     let cred_id = register_non_resident(&mut fs, &mut rng);
-    crate::clientpin::store_local_pin(&dev(), &mut fs, b"1234").unwrap();
+    crate::clientpin::store_local_pin(&dev(), &mut fs, PIN).unwrap();
     fs.put(EF_ALWAYS_UV, &[1]).unwrap();
     let mut state = crate::FidoState::new();
     // §6.2.2 step 5.4: alwaysUv treats the "uv" option as true when the pad is
@@ -1047,8 +1257,8 @@ fn u2f_handle_usable_via_ctap2_allowlist() {
     let rp_id_hash = sha256(b"example.com");
     let seed = crate::seed::load_keydev(&dev(), &mut fs).unwrap();
     // cmd_register would derive this handle + scalar from the device seed.
-    let (kh, scalar) = derive_new(&seed, &rp_id_hash, &mut rng);
-    let (x, y) = public_xy(&scalar).unwrap();
+    let (kh, scalar) = derive_new(seed.expose(), &rp_id_hash, &mut rng);
+    let (x, y) = public_xy(scalar.expose()).unwrap();
 
     let mut out = [0u8; 1024];
     let mut state = crate::FidoState::new();
@@ -1221,7 +1431,7 @@ fn mc_request_rk_uid(uid: &[u8]) -> std::vec::Vec<u8> {
 }
 
 /// Drive one makeCredential over `fs`, returning the response bytes.
-fn run_make(fs: &mut Fs<RamStorage>, rng: &mut SeqRng, req: &[u8]) -> std::vec::Vec<u8> {
+fn run_make<S: Storage>(fs: &mut Fs<S>, rng: &mut SeqRng, req: &[u8]) -> std::vec::Vec<u8> {
     let mut out = [0u8; 1024];
     let mut state = crate::FidoState::new();
     let mut presence = crate::AlwaysConfirm;
@@ -1238,7 +1448,7 @@ fn run_make(fs: &mut Fs<RamStorage>, rng: &mut SeqRng, req: &[u8]) -> std::vec::
 }
 
 /// Drive one getAssertion over `fs`, returning the response bytes.
-fn run_assert(fs: &mut Fs<RamStorage>, rng: &mut SeqRng, req: &[u8]) -> std::vec::Vec<u8> {
+fn run_assert<S: Storage>(fs: &mut Fs<S>, rng: &mut SeqRng, req: &[u8]) -> std::vec::Vec<u8> {
     let mut out = [0u8; 1024];
     let mut state = crate::FidoState::new();
     let mut presence = crate::AlwaysConfirm;
@@ -1252,6 +1462,202 @@ fn run_assert(fs: &mut Fs<RamStorage>, rng: &mut SeqRng, req: &[u8]) -> std::vec
     };
     let n = get_assertion(&mut ctx, req, &mut out).unwrap();
     out[..n].to_vec()
+}
+
+/// [`run_assert`] without the unwrap, for the paths that must REFUSE.
+fn try_assert<S: Storage>(
+    fs: &mut Fs<S>,
+    rng: &mut SeqRng,
+    req: &[u8],
+) -> Result<std::vec::Vec<u8>, CtapError> {
+    let mut out = [0u8; 1024];
+    let mut state = crate::FidoState::new();
+    let mut presence = crate::AlwaysConfirm;
+    let mut ctx = Ctx {
+        presence: &mut presence,
+        dev: dev(),
+        fs,
+        rng,
+        state: &mut state,
+        now_ms: 30,
+    };
+    let n = get_assertion(&mut ctx, req, &mut out)?;
+    Ok(out[..n].to_vec())
+}
+
+/// [`setup`] on a medium whose reads of one chosen record can be made to fail.
+fn probe_setup() -> (
+    Fs<rsk_fs::storage::faults::ProbeStuck>,
+    rsk_fs::storage::faults::ProbeMedium,
+    SeqRng,
+) {
+    let (backend, medium) = rsk_fs::storage::faults::ProbeStuck::new();
+    let mut fs = Fs::new(backend);
+    crate::tests::uv_optional(&mut fs);
+    fs.scan();
+    let mut rng = SeqRng(1);
+    ensure_seed(&dev(), &mut fs, &mut rng).unwrap();
+    (fs, medium, rng)
+}
+
+/// The chain the per-credential counter hangs on, driven end to end: a faulted
+/// `EF_CRED_CTR` read answers *unmaterialized*, the caller seeds from the global
+/// counter — itself 0 when its own record cannot be read — and the write-back
+/// merges into a zero-filled buffer. signCount is FIDO's clone-detection signal,
+/// so the host must never be handed one that did not come off the medium, and the
+/// credential the request never named must keep its own.
+#[test]
+fn a_faulted_cred_counter_probe_does_not_fabricate_a_sign_count() {
+    let (mut fs, medium, mut rng) = probe_setup();
+    let a = parse_mc(&run_make(
+        &mut fs,
+        &mut rng,
+        &mc_request_rk_uid(&[6, 6, 6, 6]),
+    ))
+    .0;
+    let b = parse_mc(&run_make(
+        &mut fs,
+        &mut rng,
+        &mc_request_rk_uid(&[7, 7, 7, 7]),
+    ))
+    .0;
+    for want in 1..=3 {
+        let r = run_assert(&mut fs, &mut rng, &ga_request(Some(&a)));
+        assert_eq!(assertion_sign_count(&r), want);
+    }
+    let r = run_assert(&mut fs, &mut rng, &ga_request(Some(&b)));
+    assert_eq!(assertion_sign_count(&r), 1);
+
+    medium.stick(Some(crate::consts::EF_CRED_CTR.get()));
+    let faulted = try_assert(&mut fs, &mut rng, &ga_request(Some(&a)));
+    medium.stick(None);
+    // B was never named by that request; its counter is pure collateral.
+    assert_eq!(
+        assertion_sign_count(&run_assert(&mut fs, &mut rng, &ga_request(Some(&b)))),
+        2,
+        "an unrelated credential's signCount regressed"
+    );
+    assert_eq!(
+        assertion_sign_count(&run_assert(&mut fs, &mut rng, &ga_request(Some(&a)))),
+        4,
+        "and the named credential's own signCount regressed"
+    );
+    assert_eq!(
+        faulted.map(|r| assertion_sign_count(&r)),
+        Err(CtapError::Other),
+        "a signCount the medium never served was signed and returned"
+    );
+}
+
+/// The call sites' own guard, isolated. A PERSISTENT fault is caught by the
+/// write-back three statements later, so those tests hold the read guard up by a
+/// neighbour: drop the `?` here and they stay green. A fault on only the FIRST
+/// read leaves the write-back working, and then nothing downstream refuses on
+/// this guard's behalf — the host gets a fabricated signCount and the medium is
+/// rewritten from it.
+#[test]
+fn a_transient_cred_counter_fault_does_not_reach_the_signature() {
+    let (mut fs, medium, mut rng) = probe_setup();
+    let a = parse_mc(&run_make(
+        &mut fs,
+        &mut rng,
+        &mc_request_rk_uid(&[8, 8, 8, 8]),
+    ))
+    .0;
+    for want in 1..=3 {
+        let r = run_assert(&mut fs, &mut rng, &ga_request(Some(&a)));
+        assert_eq!(assertion_sign_count(&r), want);
+    }
+    let before = medium
+        .value(crate::consts::EF_CRED_CTR.get())
+        .expect("the packed file is on the medium");
+
+    medium.stick_once(crate::consts::EF_CRED_CTR.get());
+    let faulted = try_assert(&mut fs, &mut rng, &ga_request(Some(&a)));
+    assert_eq!(
+        medium.value(crate::consts::EF_CRED_CTR.get()).as_deref(),
+        Some(&before[..]),
+        "the counter was rewritten from a value that was never read"
+    );
+    assert_eq!(
+        faulted.map(|r| assertion_sign_count(&r)),
+        Err(CtapError::Other),
+        "a signCount the medium never served was signed and returned"
+    );
+    // The medium recovered, so the credential resumes its own sequence.
+    assert_eq!(
+        assertion_sign_count(&run_assert(&mut fs, &mut rng, &ga_request(Some(&a)))),
+        4,
+        "the refusal cost the credential its place in its own sequence"
+    );
+}
+
+/// [`a_transient_cred_counter_fault_does_not_reach_the_signature`] for the walk:
+/// `getNextAssertion` reads the counter through its own call site, and its own
+/// write-back would otherwise stand in for the guard.
+#[test]
+fn a_transient_cred_counter_fault_does_not_reach_the_next_signature() {
+    let (mut fs, medium, mut rng) = probe_setup();
+    let mut state = crate::FidoState::new();
+    for (uid, t) in [(&[9u8, 8, 7, 6][..], 10u64), (&[1u8, 1, 1, 1][..], 20u64)] {
+        let mut out = [0u8; 1024];
+        let mut presence = crate::AlwaysConfirm;
+        let mut ctx = Ctx {
+            presence: &mut presence,
+            dev: dev(),
+            fs: &mut fs,
+            rng: &mut rng,
+            state: &mut state,
+            now_ms: t,
+        };
+        make_credential(&mut ctx, &mc_request_user(uid), &mut out).unwrap();
+    }
+    // Walk once un-faulted first: both slots leave `credential_store`'s seed of 1,
+    // and a mutant that writes 1 over a slot still holding 1 changes no byte.
+    let mut o1 = [0u8; 1024];
+    for t in [30u64, 32] {
+        let mut presence = crate::AlwaysConfirm;
+        let mut ctx = Ctx {
+            presence: &mut presence,
+            dev: dev(),
+            fs: &mut fs,
+            rng: &mut rng,
+            state: &mut state,
+            now_ms: t,
+        };
+        get_assertion(&mut ctx, &ga_request(None), &mut o1).unwrap();
+        if t == 30 {
+            get_next_assertion(&mut ctx, &mut o1).unwrap();
+        }
+    }
+    let before = medium
+        .value(crate::consts::EF_CRED_CTR.get())
+        .expect("the packed file is on the medium");
+
+    let mut o2 = [0u8; 1024];
+    medium.stick_once(crate::consts::EF_CRED_CTR.get());
+    let r = {
+        let mut presence = crate::AlwaysConfirm;
+        let mut ctx = Ctx {
+            presence: &mut presence,
+            dev: dev(),
+            fs: &mut fs,
+            rng: &mut rng,
+            state: &mut state,
+            now_ms: 31,
+        };
+        get_next_assertion(&mut ctx, &mut o2)
+    };
+    assert_eq!(
+        medium.value(crate::consts::EF_CRED_CTR.get()).as_deref(),
+        Some(&before[..]),
+        "the counter was rewritten from a value that was never read"
+    );
+    assert_eq!(
+        r,
+        Err(CtapError::Other),
+        "a signCount the medium never served was signed and returned"
+    );
 }
 
 #[test]
@@ -1298,13 +1704,13 @@ fn non_resident_sign_count_is_zero() {
     // on every assertion (nothing to correlate) and never touches EF_COUNTER.
     let (mut fs, mut rng) = setup();
     let cred_id = parse_mc(&run_make(&mut fs, &mut rng, &mc_request(false))).0;
-    let g0 = crate::seed::get_sign_counter(&mut fs);
+    let g0 = crate::seed::global_sign_counter(&mut fs).unwrap();
     for _ in 0..3 {
         let resp = run_assert(&mut fs, &mut rng, &ga_request(Some(&cred_id)));
         assert_eq!(assertion_sign_count(&resp), 0);
     }
     assert_eq!(
-        crate::seed::get_sign_counter(&mut fs),
+        crate::seed::global_sign_counter(&mut fs).unwrap(),
         g0,
         "global counter untouched by CTAP2 assertions"
     );
@@ -1323,9 +1729,9 @@ fn legacy_resident_credential_seeds_from_global_counter() {
     ))
     .0;
     // Recreate a pre-upgrade device: a non-trivial global counter and no per-cred entry.
-    fs.put(crate::consts::EF_COUNTER, &100u32.to_le_bytes())
+    fs.put_counter(crate::consts::EF_COUNTER, &100u32.to_le_bytes())
         .unwrap();
-    fs.delete(crate::consts::EF_CRED_CTR).unwrap();
+    fs.delete(crate::consts::EF_CRED_CTR.get()).unwrap();
 
     let r1 = run_assert(&mut fs, &mut rng, &ga_request(Some(&cred_id)));
     assert_eq!(
@@ -1358,9 +1764,9 @@ fn legacy_credential_survives_gap_zerofill() {
     ))
     .0;
     // Recreate a pre-upgrade device: a live global and NO per-credential file at all.
-    fs.put(crate::consts::EF_COUNTER, &50u32.to_le_bytes())
+    fs.put_counter(crate::consts::EF_COUNTER, &50u32.to_le_bytes())
         .unwrap();
-    fs.delete(crate::consts::EF_CRED_CTR).unwrap();
+    fs.delete(crate::consts::EF_CRED_CTR.get()).unwrap();
 
     // Assert H (slot 1) first: this materializes slot 1 and zero-extends the packed
     // file over slot 0.
@@ -1934,9 +2340,9 @@ fn get_next_assertion_expires_after_a_quiet_thirty_seconds() {
 /// FIRST channel's clientDataHash, under the first request's presence decision,
 /// having neither supplied the one nor satisfied the other.
 ///
-/// Ported from OpenSK's `test_channel_interleaving`; the same scoping this state
-/// struct's neighbour `mse_cid` already applies, and the unscoped version of it
-/// is what audit run-31 filed as HIGH.
+/// Ported from OpenSK's `test_channel_interleaving`; the same scoping the MSE
+/// channel in this state struct already applies to its `cid`, and the unscoped
+/// version of it is what audit run-31 filed as HIGH.
 #[test]
 fn get_next_assertion_refuses_a_second_channel() {
     const CHANNEL_A: u32 = 0x0100_0000;
@@ -2489,7 +2895,7 @@ fn stored_box_and_seed(fs: &mut Fs<RamStorage>) -> (std::vec::Vec<u8>, [u8; 32])
     let mut rec = [0u8; 1024];
     let n = fs.read(EF_CRED, &mut rec).unwrap();
     let seed = crate::seed::load_keydev(&dev(), fs).unwrap();
-    (cred_record_box(&rec[..n]).to_vec(), seed)
+    (cred_record_box(&rec[..n]).to_vec(), *seed.expose())
 }
 
 fn cose_xy(e: &mut Encoder<Cursor<&mut [u8]>>, x: &[u8], y: &[u8]) {
@@ -2582,7 +2988,10 @@ fn hmac_secret_assertion_end_to_end() {
     // the box, so the reseal-stable id is the expected derivation input.
     let (_cred_box, seed) = stored_box_and_seed(&mut fs);
     let cr = crate::credential::derive_hmac_key(&seed, &resident_id[..]);
-    assert_eq!(&dec[..], &rsk_crypto::hmac_sha256(&cr[..32], &salt)[..]);
+    assert_eq!(
+        &dec[..],
+        &rsk_crypto::hmac_sha256(&cr.expose()[..32], &salt)[..]
+    );
 }
 
 fn run_mc_state(
@@ -2794,8 +3203,11 @@ fn hmac_secret_survives_updateuserinfo_reseal_end_to_end() {
     // And it is the correct HMAC(CredRandomWithoutUV, salt), keyed off the STABLE
     // resident id rather than the rotated box.
     let seed = crate::seed::load_keydev(&dev(), &mut fs).unwrap();
-    let cr = crate::credential::derive_hmac_key(&seed, &resident_id[..]);
-    assert_eq!(dec1, rsk_crypto::hmac_sha256(&cr[..32], &salt).to_vec());
+    let cr = crate::credential::derive_hmac_key(seed.expose(), &resident_id[..]);
+    assert_eq!(
+        dec1,
+        rsk_crypto::hmac_sha256(&cr.expose()[..32], &salt).to_vec()
+    );
 }
 
 // The CTAP 2.1 large-blob design, which a `largeblob-ext` build withdraws
@@ -3178,6 +3590,45 @@ fn mldsa44_register_then_login_verifies() {
     );
 }
 
+fn mldsa87_verify(pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+    let pk: [u8; rsk_crypto::MLDSA87_PK_LEN] = pk.try_into().expect("AKP pk length");
+    let sig: [u8; rsk_crypto::MLDSA87_SIG_LEN] = sig.try_into().expect("ML-DSA sig length");
+    rsk_crypto::mldsa87_verify(&pk, msg, &sig)
+}
+
+/// ML-DSA-87 is the widest credential the device makes: a 2592-byte AKP key and
+/// a 4627-byte assertion. Both cross the buffers that the narrower sets leave
+/// slack in (`AD_BUF`, `MAX_SIG_LEN`), so this round-trip is what proves those
+/// ceilings were raised together rather than one of them silently truncating.
+#[test]
+fn mldsa87_register_then_login_verifies() {
+    use crate::consts::ALG_MLDSA87;
+    let (mut fs, mut rng) = setup();
+
+    let mc = call(&mut fs, &mut rng, 10, |ctx, out| {
+        make_credential(ctx, &mc_request_alg(ALG_MLDSA87), out)
+    })
+    .unwrap();
+    let (cred_id, alg, pk) = parse_mc_akp(&mc);
+    assert_eq!(alg, ALG_MLDSA87);
+    assert_eq!(pk.len(), rsk_crypto::MLDSA87_PK_LEN);
+    assert_basic_att_stmt(&mc);
+
+    let ga = call(&mut fs, &mut rng, 20, |ctx, out| {
+        get_assertion(ctx, &ga_request(Some(&cred_id)), out)
+    })
+    .unwrap();
+    let ad = assertion_auth_data(&ga);
+    let sig = assertion_sig(&ga);
+    assert_eq!(sig.len(), rsk_crypto::MLDSA87_SIG_LEN);
+    let mut signed = ad;
+    signed.extend_from_slice(&CDH);
+    assert!(
+        mldsa87_verify(&pk, &signed, &sig),
+        "ML-DSA-87 assertion verifies under the credential key"
+    );
+}
+
 fn mldsa65_verify(pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
     let pk: [u8; rsk_crypto::MLDSA65_PK_LEN] = pk.try_into().expect("AKP pk length");
     let sig: [u8; rsk_crypto::MLDSA65_SIG_LEN] = sig.try_into().expect("ML-DSA sig length");
@@ -3469,8 +3920,316 @@ fn maximal_box_creates_and_asserts() {
     verify_assertion(&ga, &x, &y);
 }
 
-// An rpId or user.id past its ceiling is rejected explicitly (InvalidLength),
-// not by a downstream box overflow that would surface as a vague Other.
+// The reference type-checks the value of every extension it ADVERTISES, on every
+// command, including the ones that do nothing there — and ignores an unknown name
+// whatever its value. Measured on a YubiKey 5.8.0 over getAssertion: `credProtect`
+// takes a uint, `minPinLength` a bool, `hmac-secret`/`hmac-secret-mc` a map or a
+// boolean, and each answers CBOR_UNEXPECTED_TYPE to anything else, while `zz-nope`
+// is ignored as an int, a string and an array. We checked four of the seven names
+// and skipped the other three, so a malformed request completed as if it had asked
+// for nothing. The unknown half is pinned too: tightening into it would refuse
+// requests every other authenticator accepts.
+/// One extension value, written straight into the request encoder. Named because
+/// the closure type is otherwise `clippy::type_complexity`'s business.
+type ExtValue<'a> = &'a dyn Fn(&mut Encoder<Cursor<&mut [u8]>>);
+
+#[test]
+fn an_advertised_extension_name_is_type_checked_wherever_it_appears() {
+    let (mut fs, mut rng) = setup();
+    // `req` writes the extensions map with one entry whose value `write` encodes.
+    let req = |name: &str, write: ExtValue| {
+        let mut buf = [0u8; 256];
+        let n = {
+            let mut e = Encoder::new(Cursor::new(&mut buf[..]));
+            e.map(4).unwrap();
+            e.u8(1).unwrap().str("ok.com").unwrap();
+            e.u8(2).unwrap().bytes(&CDH).unwrap();
+            e.u8(4).unwrap().map(1).unwrap();
+            e.str(name).unwrap();
+            write(&mut e);
+            e.u8(5).unwrap().map(1).unwrap();
+            e.str("up").unwrap().bool(false).unwrap();
+            e.writer().position()
+        };
+        buf[..n].to_vec()
+    };
+    let int = |e: &mut Encoder<Cursor<&mut [u8]>>| {
+        e.u8(1).unwrap();
+    };
+    let text = |e: &mut Encoder<Cursor<&mut [u8]>>| {
+        e.str("x").unwrap();
+    };
+    let boolean = |e: &mut Encoder<Cursor<&mut [u8]>>| {
+        e.bool(true).unwrap();
+    };
+    let list = |e: &mut Encoder<Cursor<&mut [u8]>>| {
+        e.array(1).unwrap().u8(1).unwrap();
+    };
+
+    let run = |fs: &mut _, rng: &mut _, body: &[u8]| {
+        let mut out = [0u8; 512];
+        let mut state = crate::FidoState::new();
+        let mut presence = crate::AlwaysConfirm;
+        let mut ctx = Ctx {
+            presence: &mut presence,
+            dev: dev(),
+            fs,
+            rng,
+            state: &mut state,
+            now_ms: 10,
+        };
+        get_assertion(&mut ctx, body, &mut out)
+    };
+
+    // Every advertised name, with a value of the wrong CBOR type for it.
+    let wrong: [(&str, ExtValue); 5] = [
+        ("credProtect", &text),
+        ("minPinLength", &int),
+        ("hmac-secret", &int),
+        ("hmac-secret-mc", &int),
+        ("credBlob", &int),
+    ];
+    for (name, write) in wrong {
+        assert_eq!(
+            run(&mut fs, &mut rng, &req(name, write)),
+            Err(CtapError::CborUnexpectedType),
+            "`{name}` carries a value of the wrong type and must be refused as one"
+        );
+    }
+    // The same names at the type the reference accepts: never that error.
+    let right: [(&str, ExtValue); 5] = [
+        ("credProtect", &int),
+        ("minPinLength", &boolean),
+        ("hmac-secret", &boolean),
+        ("hmac-secret-mc", &boolean),
+        ("credBlob", &boolean),
+    ];
+    for (name, write) in right {
+        assert_ne!(
+            run(&mut fs, &mut rng, &req(name, write)),
+            Err(CtapError::CborUnexpectedType),
+            "`{name}` at its own type must not be refused"
+        );
+    }
+    // And the other half of the rule: an unknown name is ignored at ANY type.
+    let unknown: [ExtValue; 3] = [&int, &text, &list];
+    for write in unknown {
+        assert_ne!(
+            run(&mut fs, &mut rng, &req("zz-not-a-thing", write)),
+            Err(CtapError::CborUnexpectedType),
+            "an unknown extension must be ignored whatever it carries"
+        );
+    }
+}
+
+// The whole malformed-mandatory-parameter matrix, both commands, pinned against a
+// real YubiKey 5.8.0. Nothing asserted the present-but-unusable shapes before this
+// — the split that closed them was invisible to 686 tests — and the ABSENT rows are
+// half the point: they must keep answering `MissingParameter`, which is what says
+// the split narrowed the guard rather than moved it.
+#[test]
+fn a_present_but_unusable_parameter_is_not_a_missing_one() {
+    let (mut fs, mut rng) = setup();
+    let ga = |rp: &str, cdh: &[u8], keys: u64| {
+        let mut buf = [0u8; 256];
+        let n = {
+            let mut e = Encoder::new(Cursor::new(&mut buf[..]));
+            e.map(keys).unwrap();
+            if keys >= 1 {
+                e.u8(1).unwrap().str(rp).unwrap();
+            }
+            if keys >= 2 {
+                e.u8(2).unwrap().bytes(cdh).unwrap();
+            }
+            e.writer().position()
+        };
+        buf[..n].to_vec()
+    };
+    let mc = |rp: &str, cdh: &[u8], uid: &[u8]| {
+        let mut buf = [0u8; 256];
+        let n = {
+            let mut e = Encoder::new(Cursor::new(&mut buf[..]));
+            e.map(4).unwrap();
+            e.u8(1).unwrap().bytes(cdh).unwrap();
+            e.u8(2).unwrap().map(1).unwrap();
+            e.str("id").unwrap().str(rp).unwrap();
+            e.u8(3).unwrap().map(1).unwrap();
+            e.str("id").unwrap().bytes(uid).unwrap();
+            e.u8(4).unwrap().array(1).unwrap().map(2).unwrap();
+            e.str("alg").unwrap().i64(ALG_ES256).unwrap();
+            e.str("type").unwrap().str("public-key").unwrap();
+            e.writer().position()
+        };
+        buf[..n].to_vec()
+    };
+
+    // The `id` sub-field ABSENT from the rp / user map, which is a third thing
+    // again: the key IS sent, its `id` is not. `which` picks the entity to gut.
+    let mc_no_id = |which: u8| {
+        let mut buf = [0u8; 256];
+        let n = {
+            let mut e = Encoder::new(Cursor::new(&mut buf[..]));
+            e.map(4).unwrap();
+            e.u8(1).unwrap().bytes(&CDH).unwrap();
+            e.u8(2).unwrap().map(1).unwrap();
+            if which == 2 {
+                e.str("name").unwrap().str("ex").unwrap();
+            } else {
+                e.str("id").unwrap().str("ok.com").unwrap();
+            }
+            e.u8(3).unwrap().map(1).unwrap();
+            if which == 3 {
+                e.str("name").unwrap().str("a").unwrap();
+            } else {
+                e.str("id").unwrap().bytes(&[1u8, 2, 3, 4]).unwrap();
+            }
+            e.u8(4).unwrap().array(1).unwrap().map(2).unwrap();
+            e.str("alg").unwrap().i64(ALG_ES256).unwrap();
+            e.str("type").unwrap().str("public-key").unwrap();
+            e.writer().position()
+        };
+        buf[..n].to_vec()
+    };
+
+    // The same request truncated after `keys` mandatory keys.
+    let mc_trunc = |keys: u64| {
+        let mut buf = [0u8; 256];
+        let n = {
+            let mut e = Encoder::new(Cursor::new(&mut buf[..]));
+            e.map(keys).unwrap();
+            if keys >= 1 {
+                e.u8(1).unwrap().bytes(&CDH).unwrap();
+            }
+            if keys >= 2 {
+                e.u8(2).unwrap().map(1).unwrap();
+                e.str("id").unwrap().str("ok.com").unwrap();
+            }
+            e.writer().position()
+        };
+        buf[..n].to_vec()
+    };
+
+    let short = [0x42u8; 31];
+    let ok_uid = [1u8, 2, 3, 4];
+    let cases: std::vec::Vec<(&str, std::vec::Vec<u8>, bool, CtapError)> = std::vec![
+        // getAssertion: present and unusable -> by length.
+        (
+            "GA rpId empty",
+            ga("", &CDH, 2),
+            false,
+            CtapError::InvalidLength
+        ),
+        (
+            "GA cdh short",
+            ga("ok.com", &short, 2),
+            false,
+            CtapError::InvalidLength
+        ),
+        (
+            "GA cdh empty",
+            ga("ok.com", &[], 2),
+            false,
+            CtapError::InvalidLength
+        ),
+        // getAssertion: genuinely absent -> unchanged.
+        (
+            "GA cdh absent",
+            ga("ok.com", &CDH, 1),
+            false,
+            CtapError::MissingParameter
+        ),
+        (
+            "GA all absent",
+            ga("ok.com", &CDH, 0),
+            false,
+            CtapError::MissingParameter
+        ),
+        // makeCredential: the fixed-size fields by length, the user entity by content.
+        (
+            "MC rpId empty",
+            mc("", &CDH, &ok_uid),
+            true,
+            CtapError::InvalidLength
+        ),
+        (
+            "MC cdh short",
+            mc("ok.com", &short, &ok_uid),
+            true,
+            CtapError::InvalidLength
+        ),
+        (
+            "MC userId empty",
+            mc("ok.com", &CDH, &[]),
+            true,
+            CtapError::InvalidParameter
+        ),
+        // And the truncations, which the ordered-key check could not see: each of
+        // these ends BEFORE a mandatory key, so nothing later arrives to compare
+        // against. Measured on a YubiKey 5.8.0: `0x14` for every one.
+        (
+            "MC empty map",
+            mc_trunc(0),
+            true,
+            CtapError::MissingParameter
+        ),
+        (
+            "MC {1} only",
+            mc_trunc(1),
+            true,
+            CtapError::MissingParameter
+        ),
+        (
+            "MC {1,2} only",
+            mc_trunc(2),
+            true,
+            CtapError::MissingParameter
+        ),
+        // An `id` missing from INSIDE the entity map. The value it leaves behind
+        // is the same empty one a present-but-empty `id` leaves, so the shape
+        // checks below cannot tell them apart — and the reference does: it calls
+        // this absence `MissingParameter` and the empty value a length error.
+        // Both of these regressed to the shape codes on the first split, and only
+        // the two-key hardware differential caught it.
+        (
+            "MC rp map has no id",
+            mc_no_id(2),
+            true,
+            CtapError::MissingParameter
+        ),
+        (
+            "MC user map has no id",
+            mc_no_id(3),
+            true,
+            CtapError::MissingParameter
+        ),
+    ];
+
+    for (label, req, is_mc, expected) in cases {
+        let mut out = [0u8; 512];
+        let mut state = crate::FidoState::new();
+        let mut presence = crate::AlwaysConfirm;
+        let mut ctx = Ctx {
+            presence: &mut presence,
+            dev: dev(),
+            fs: &mut fs,
+            rng: &mut rng,
+            state: &mut state,
+            now_ms: 10,
+        };
+        let got = if is_mc {
+            make_credential(&mut ctx, &req, &mut out)
+        } else {
+            get_assertion(&mut ctx, &req, &mut out)
+        };
+        assert_eq!(got, Err(expected), "{label}");
+    }
+}
+
+// An rpId or user.id past its ceiling is rejected explicitly, not by a downstream
+// box overflow that would surface as a vague Other — and each by the code the
+// reference uses for THAT field: an rpId answers by length, a user.id by content
+// (measured on a YubiKey 5.8.0, which answers `0x02` to a 65-byte user.id). The
+// pairing is the point: one shared code here hid that split for both fields.
 #[test]
 fn overlong_rpid_or_userid_rejected() {
     let (mut fs, mut rng) = setup();
@@ -3492,7 +4251,10 @@ fn overlong_rpid_or_userid_rejected() {
         };
         buf[..n].to_vec()
     };
-    for req in [mk(&over_rp, &[1, 2, 3, 4]), mk("ok.com", &[0u8; 65])] {
+    for (req, expected) in [
+        (mk(&over_rp, &[1, 2, 3, 4]), CtapError::InvalidLength),
+        (mk("ok.com", &[0u8; 65]), CtapError::InvalidParameter),
+    ] {
         let mut out = [0u8; 512];
         let mut state = crate::FidoState::new();
         let mut presence = crate::AlwaysConfirm;
@@ -3504,10 +4266,7 @@ fn overlong_rpid_or_userid_rejected() {
             state: &mut state,
             now_ms: 10,
         };
-        assert_eq!(
-            make_credential(&mut ctx, &req, &mut out),
-            Err(CtapError::InvalidLength)
-        );
+        assert_eq!(make_credential(&mut ctx, &req, &mut out), Err(expected));
     }
 }
 
@@ -3707,8 +4466,8 @@ fn getnextassertion_hmac_secret_keys_off_resident_id() {
 
     let seed = crate::seed::load_keydev(&dev(), &mut fs).unwrap();
     let expected = |cred_id: &[u8]| {
-        let cr = crate::credential::derive_hmac_key(&seed, cred_id);
-        rsk_crypto::hmac_sha256(&cr[..32], &salt).to_vec()
+        let cr = crate::credential::derive_hmac_key(seed.expose(), cred_id);
+        rsk_crypto::hmac_sha256(&cr.expose()[..32], &salt).to_vec()
     };
 
     // Discovery getAssertion → newest credential; its hmac output keys off its id.
@@ -3791,8 +4550,8 @@ impl crate::UserPresence for DisplayPad {
         true
     }
     fn collect_pin(&mut self, _min: usize, out: &mut [u8]) -> crate::PinEntry {
-        out[..4].copy_from_slice(b"1234");
-        crate::PinEntry::Entered(4)
+        out[..PIN.len()].copy_from_slice(PIN);
+        crate::PinEntry::Entered(PIN.len())
     }
 }
 
@@ -3806,7 +4565,7 @@ fn builtin_uv_still_names_the_rp_on_a_display() {
     // backend that paints ceremonies the card must survive; the flags are unchanged.
     let (mut fs, mut rng) = setup();
     let cred_id = register_non_resident(&mut fs, &mut rng);
-    crate::clientpin::store_local_pin(&dev(), &mut fs, b"1234").unwrap();
+    crate::clientpin::store_local_pin(&dev(), &mut fs, PIN).unwrap();
     let mut state = crate::FidoState::new();
     let mut out = [0u8; 1024];
     let mut pad = DisplayPad::new();
@@ -4418,3 +5177,94 @@ fn hmac_secret_length_and_mac_codes() {
         .unwrap();
     }
 }
+
+/// An extended-length U2F command, as U2F HID frames one.
+fn u2f_apdu(ins: u8, p1: u8, data: &[u8]) -> std::vec::Vec<u8> {
+    let lc = u16::try_from(data.len()).unwrap().to_be_bytes();
+    [&[0x00, ins, p1, 0x00, 0x00, lc[0], lc[1]][..], data].concat()
+}
+
+/// YubiKey 5.8.0, measured 2026-09-30: one U2F registration asserted by U2F
+/// AUTHENTICATE, by CTAP2 with the AppID as its rpId (`up: false`, then `up: true`)
+/// and by AUTHENTICATE again reports one rising counter there: 1, 4, 7, 11. RS-Key's
+/// steps are +1; a signCount 0 on the CTAP2 path reads to a relying party as a clone.
+#[test]
+fn a_u2f_credential_counts_on_one_counter_over_both_protocols() {
+    use crate::consts::{CTAP_AUTHENTICATE, CTAP_REGISTER, U2F_AUTH_ENFORCE};
+    use crate::u2f::process_u2f;
+    use rsk_sdk::{Apdu, Sw};
+    let (mut fs, mut rng) = setup();
+    let app = sha256(b"example.com");
+    let chal = [0xC4u8; 32];
+    let mut out = [0u8; 1024];
+    let mut state = crate::FidoState::new();
+    let mut presence = crate::AlwaysConfirm;
+    let mut ctx = Ctx {
+        presence: &mut presence,
+        dev: dev(),
+        fs: &mut fs,
+        rng: &mut rng,
+        state: &mut state,
+        now_ms: 20,
+    };
+    let register = u2f_apdu(CTAP_REGISTER, 0, &[chal, app].concat());
+    let (sw, _) = process_u2f(&mut ctx, &Apdu::parse(&register).unwrap(), &mut out);
+    assert_eq!(sw, Sw::OK);
+    let kh = out[67..67 + KEY_HANDLE_LEN].to_vec();
+    let body = [&chal[..], &app, &[KEY_HANDLE_LEN as u8], &kh].concat();
+    let authenticate = u2f_apdu(CTAP_AUTHENTICATE, U2F_AUTH_ENFORCE, &body);
+    let authenticate = Apdu::parse(&authenticate).unwrap();
+
+    let mut counts = std::vec::Vec::new();
+    assert_eq!(process_u2f(&mut ctx, &authenticate, &mut out).0, Sw::OK);
+    counts.push(u32::from_be_bytes(out[1..5].try_into().unwrap()));
+    for up in [false, true] {
+        let n = get_assertion(&mut ctx, &ga_request_up(&kh, up), &mut out).unwrap();
+        counts.push(assertion_sign_count(&out[..n]));
+    }
+    assert_eq!(process_u2f(&mut ctx, &authenticate, &mut out).0, Sw::OK);
+    counts.push(u32::from_be_bytes(out[1..5].try_into().unwrap()));
+    let first = counts[0];
+    assert_eq!(counts, [first, first + 1, first + 2, first + 3]);
+}
+
+/// Read and advanced before anything is signed, as U2F AUTHENTICATE reads it: a
+/// U2F credential whose counter the flash will not serve is not asserted over CTAP2
+/// at all, rather than asserted with a signCount 0.
+#[test]
+fn a_u2f_credential_whose_counter_will_not_read_is_not_asserted() {
+    let (backend, medium) = rsk_fs::storage::faults::ProbeStuck::new();
+    let mut fs = Fs::new(backend);
+    fs.scan();
+    crate::tests::uv_optional(&mut fs);
+    let mut rng = SeqRng(1);
+    ensure_seed(&dev(), &mut fs, &mut rng).unwrap();
+    let seed = crate::seed::load_keydev(&dev(), &mut fs).unwrap();
+    let (kh, _) = crate::keyderiv::derive_new(seed.expose(), &sha256(b"example.com"), &mut rng);
+    medium.stick(Some(crate::consts::EF_COUNTER.get()));
+    let mut out = [0u8; 1024];
+    let mut state = crate::FidoState::new();
+    let mut presence = crate::AlwaysConfirm;
+    let mut ctx = Ctx {
+        presence: &mut presence,
+        dev: dev(),
+        fs: &mut fs,
+        rng: &mut rng,
+        state: &mut state,
+        now_ms: 20,
+    };
+    assert_eq!(
+        get_assertion(&mut ctx, &ga_request_up(&kh, false), &mut out),
+        Err(CtapError::Other)
+    );
+}
+
+// The read-fault sweep lives in its own file; it needs this module's fixtures.
+#[path = "getassertion_reads_tests.rs"]
+mod reads;
+
+#[path = "getassertion_restart_tests.rs"]
+mod restarts;
+
+#[path = "getassertion_component_tests.rs"]
+mod component;

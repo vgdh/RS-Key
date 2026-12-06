@@ -2,8 +2,9 @@
 // Copyright (C) 2026 RS-Key contributors
 
 use super::*;
+use rsk_ec::{Curve, PrivKey};
+use rsk_fs::storage::faults::{Cut, CutMedium, ProbeStuck};
 use rsk_fs::storage::ram::RamStorage;
-use rsk_openpgp::keys::{Curve, PrivKey};
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -33,6 +34,16 @@ fn new_fs() -> Fs<RamStorage> {
     let mut fs = Fs::new(RamStorage::new());
     fs.scan();
     fs
+}
+
+/// [`new_fs`] on a medium that logs the order of the appends it serves — the only
+/// place the re-arm of the at-rest lap can be seen to land BEFORE the re-key it
+/// covers rather than after it.
+fn new_cut_fs() -> (Fs<Cut>, CutMedium) {
+    let (cut, medium) = Cut::new();
+    let mut fs = Fs::new(cut);
+    fs.scan();
+    (fs, medium)
 }
 
 fn select<S: Storage>(app: &mut PivApplet, fs: &mut Fs<S>) -> Vec<u8> {
@@ -67,7 +78,7 @@ fn run<S: Storage>(
 ) -> (Sw, Vec<u8>) {
     let raw = apdu_bytes(ins, p1, p2, data);
     let apdu = Apdu::parse(&raw).unwrap();
-    let mut out = [0u8; 2048];
+    let mut out = [0u8; rsk_sdk::applet::RESP_BUILD];
     let mut res = ResBuf::new(&mut out);
     let sw = Applet::process(app, &apdu, fs, &mut res);
     (sw, res.as_slice().to_vec())
@@ -110,6 +121,33 @@ fn gen_template(algo: u8) -> Vec<u8> {
     vec![0xAC, 0x03, 0x80, 0x01, algo]
 }
 
+/// The RSA pair a case uses when the key size is its FIXTURE and not its
+/// subject: `fips-profile` refuses to *provision* RSA-1024 (SP 800-131A) but
+/// takes it as an algorithm id, so the two sizes swap under that profile rather
+/// than the case asserting an error the build cannot produce.
+const ALGO_RSA_FIXTURE: u8 = if cfg!(feature = "fips-profile") {
+    ALGO_RSA2048
+} else {
+    ALGO_RSA1024
+};
+/// The other id of that pair — the one the provisioned slot does NOT hold.
+const ALGO_RSA_OTHER: u8 = if cfg!(feature = "fips-profile") {
+    ALGO_RSA1024
+} else {
+    ALGO_RSA2048
+};
+/// Modulus bytes of each: the cryptogram length a slot holding that key takes.
+const RSA_FIXTURE_BYTES: usize = if cfg!(feature = "fips-profile") {
+    256
+} else {
+    128
+};
+const RSA_OTHER_BYTES: usize = if cfg!(feature = "fips-profile") {
+    128
+} else {
+    256
+};
+
 /// P-256 GENERAL AUTHENTICATE over a fixed digest at `slot`.
 fn sign_p256<S: Storage>(app: &mut PivApplet, fs: &mut Fs<S>, slot: u8) -> Sw {
     let mut msg = vec![0x7C, 0x24, 0x82, 0x00, 0x81, 0x20];
@@ -146,6 +184,114 @@ fn ec_point_of(resp: &[u8]) -> Vec<u8> {
     assert_eq!(body[0], 0x86);
     let plen = body[1] as usize;
     body[2..2 + plen].to_vec()
+}
+
+#[test]
+fn rsa_sw_reproduces_every_status_word() {
+    // The applet's whole share of the RSA wire surface is this table, and it must
+    // stay identical to the OpenPGP applet's copy — `rsk-rsa` names the target in
+    // each variant's doc. Assert the four arms one by one, so a swapped pair
+    // cannot pass by covering for each other.
+    assert_eq!(
+        rsa_sw(RsaError::BadWidth),
+        Sw::WRONG_LENGTH,
+        "a bad width must stay 6700"
+    );
+    assert_eq!(
+        rsa_sw(RsaError::BadBlock),
+        Sw::WRONG_DATA,
+        "a bad input block must stay 6A80"
+    );
+    assert_eq!(
+        rsa_sw(RsaError::BadBlob),
+        Sw::MEMORY_FAILURE,
+        "an unreadable stored blob must stay 6581"
+    );
+    assert_eq!(
+        rsa_sw(RsaError::Failed),
+        Sw::EXEC_ERROR,
+        "a failed computation must stay 6400"
+    );
+}
+
+#[test]
+fn ec_sw_reproduces_every_status_word() {
+    // The EC twin of the table above, and it must stay identical to the other
+    // applet's copy — `rsk-ec` names the target in each variant's doc. Assert
+    // the arms one by one, so a swapped pair cannot pass by covering for each
+    // other.
+    assert_eq!(
+        ec_sw(EcError::Failed),
+        Sw::EXEC_ERROR,
+        "a failed computation must stay 6400"
+    );
+    assert_eq!(
+        ec_sw(EcError::BadPoint),
+        Sw::WRONG_DATA,
+        "an undecodable peer point must stay 6A80, identical to the OpenPGP copy"
+    );
+    assert_eq!(
+        ec_sw(EcError::RejectedPoint),
+        Sw::MEMORY_FAILURE,
+        "the arm stays 6581 like the OpenPGP copy; PIV's agreement answers 6A80 first"
+    );
+    assert_eq!(
+        ec_sw(EcError::Unsupported),
+        Sw::FUNC_NOT_SUPPORTED,
+        "an operation the curve does not offer must stay 6A81"
+    );
+}
+
+#[test]
+fn keys_sealed_by_the_previous_build_still_load() {
+    // Real records, produced by the build at 868653b — the commit before the EC
+    // key type left `rsk-openpgp` for `rsk-ec` — with this Device, this scalar
+    // and TestRng(0xC0FFEE). They are the whole cross-version surface of the
+    // move: `[curve_id] ‖ scalar` under the kbase seal, read back through
+    // `Curve::from_id` and `PrivKey::from_scalar`. A renumbered tag or a changed
+    // scalar width would leave a provisioned key unloadable, and neither a
+    // round-trip within one build nor a differential against RustCrypto can see
+    // that, because both sides would move together. (All four were sealed by one
+    // fixed test RNG and so share a nonce — a fixture artifact over four public
+    // plaintexts, never a device property.)
+    let dev = Device {
+        serial_hash: &HASH,
+        serial_id: &SERIAL,
+        otp_key: None,
+        latched: false,
+    };
+    let fid = key_fid(SLOT_AUTHENTICATION);
+    let cases: [(&str, Curve, &[u8]); 4] = [
+        (
+            "82ffe4b5fee89f055612b6d84ae7f6864dfb7a69929400c0fc086a11f66bbb852febb70601032f2b25fa1cbdba01d5126056f1790abb1d1e955584d720",
+            Curve::P256,
+            &[0x11u8; 32],
+        ),
+        (
+            "82ffe4b5fee89f055612b6d84dd4c5b57ec8495aa1a733f3cf3b5922c55888b61cd8843532301c1816c92f8e899fbf96a62813a9d3dbed14d231fd87e22c7bfe7ff949a95a1ed5e1fd946a1f18",
+            Curve::P384,
+            &[0x22u8; 48],
+        ),
+        (
+            "82ffe4b5fee89f055612b6d857c5d4a46fd9584bb0b622e2de2a4833d44999a70dc9952423210d0907d83e9f98164012f379dae4d7a307be0e76c35848",
+            Curve::Ed25519,
+            &[0x33u8; 32],
+        ),
+        (
+            "82ffe4b5fee89f055612b6d856b2a3d318ae2f3cc7c15595a95d3f44a33eeed07abee25354567a7e70af49e8ef736acf46f9ed19aab1c57b4abe656413",
+            Curve::X25519,
+            &[0x44u8; 32],
+        ),
+    ];
+    for (blob_hex, curve, scalar) in cases {
+        let blob = rsk_rsa::vectors::hex(blob_hex);
+        let mut fs = new_fs();
+        fs.put_key(fid, Sealed::wrap(&blob)).unwrap();
+        let key = seal::load_ec_key(&dev, &mut fs, fid)
+            .unwrap_or_else(|e| panic!("{curve:?} record from the old build refused: {e:?}"));
+        assert_eq!(key.curve(), curve, "{curve:?} decoded as the wrong curve");
+        assert_eq!(key.scalar(), scalar, "{curve:?} scalar came back changed");
+    }
 }
 
 #[test]
@@ -285,6 +431,82 @@ fn management_auth_preserves_pin_verification() {
 }
 
 #[test]
+fn a_wrong_pin_is_refused_on_the_kbase_fallback_path() {
+    // The whole PIN gate hangs on `!matched && otp_key.is_some() && ct_eq(..)`.
+    // Written `!matched && otp_key.is_some() || ct_eq(..)` it short-circuits on
+    // ANY wrong PIN straight into the migration body, which calls
+    // `put_pin_verifier` with the PIN just offered and sets `matched = true` —
+    // wrong PIN accepted AND stored as the new one. Killed by no test, because
+    // the fallback is only reachable on an OTP-provisioned device and every PIV
+    // test that offers a wrong PIN runs without one (found by the reverse
+    // mutation pass, D2). Its FIDO twin at `clientpin.rs:838` is not the same
+    // shape: there the `ct_eq` sits inside the block, so a widened guard still
+    // cannot write.
+    const OTP: [u8; 32] = [0x44; 32];
+    fn otp_source(out: &mut [u8; 32]) -> bool {
+        *out = OTP;
+        true
+    }
+    let rng = RefCell::new(TestRng(7));
+    let pres = RefCell::new(AlwaysConfirm);
+    let mut app = PivApplet::new(SERIAL, HASH, None, &rng, &pres);
+    let mut fs = new_fs();
+    select(&mut app, &mut fs);
+    let dev_new = Device {
+        serial_hash: &HASH,
+        serial_id: &SERIAL,
+        otp_key: Some(&OTP),
+        latched: false,
+    };
+    migrate_kbase(&dev_new, &mut fs, &mut TestRng(9));
+
+    let mut app2 = PivApplet::new(SERIAL, HASH, Some(FusedKey::open(otp_source)), &rng, &pres);
+    select(&mut app2, &mut fs);
+    let wrong: [u8; 8] = [b'9', b'9', b'9', b'9', b'9', b'9', 0xFF, 0xFF];
+    // Twice, because the retry counter moves between them — what must NOT move
+    // is which PIN the record holds.
+    for attempt in 0..2 {
+        assert_ne!(
+            run(&mut app2, &mut fs, INS_VERIFY, 0, 0x80, &wrong).0,
+            Sw::OK,
+            "a wrong PIN must never verify on the fallback path (attempt {attempt})"
+        );
+    }
+    assert_eq!(
+        run(&mut app2, &mut fs, INS_VERIFY, 0, 0x80, &DEFAULT_PIN).0,
+        Sw::OK,
+        "the real PIN must still verify — the wrong one must not have been stored"
+    );
+}
+
+#[test]
+fn a_deselect_drops_the_pin_status() {
+    // `RSKeyAppletSeams!NoStatusOutsideItsSelection` — SEC-SEAM-001 at the code
+    // level. The model catches an applet keeping its status across a deselect
+    // (`BugSelectKeepsOtherApplet`); emptying this applet's `deselect` was killed
+    // by no test, so selecting another application and coming back would have
+    // inherited a verified PIN. VERIFY with an empty body is the status query:
+    // `9000` while verified, `63Cx` once it is not.
+    let rng = RefCell::new(TestRng(7));
+    let pres = RefCell::new(AlwaysConfirm);
+    let mut app = PivApplet::new(SERIAL, HASH, None, &rng, &pres);
+    let mut fs = new_fs();
+    select(&mut app, &mut fs);
+    verify_pin(&mut app, &mut fs);
+    assert_eq!(
+        run(&mut app, &mut fs, INS_VERIFY, 0, 0x80, &[]).0,
+        Sw::OK,
+        "the status query must report the PIN verified inside its own selection"
+    );
+    Applet::deselect(&mut app, &mut fs);
+    assert_ne!(
+        run(&mut app, &mut fs, INS_VERIFY, 0, 0x80, &[]).0,
+        Sw::OK,
+        "the PIN status must not outlive the selection that earned it"
+    );
+}
+
+#[test]
 fn select_returns_apt() {
     let rng = RefCell::new(TestRng(7));
     let pres = RefCell::new(AlwaysConfirm);
@@ -293,6 +515,12 @@ fn select_returns_apt() {
     let apt = select(&mut app, &mut fs);
     assert_eq!(apt[0], 0x61);
     assert_eq!(apt[1] as usize, apt.len() - 2, "APT length backpatched");
+    // A YubiKey 5.8.0's, byte for byte (measured 2026-09-25).
+    let yubikey: &[u8] = &[
+        0x61, 0x11, 0x4F, 0x06, 0x00, 0x00, 0x10, 0x00, 0x01, 0x00, 0x79, 0x07, 0x4F, 0x05, 0xA0,
+        0x00, 0x00, 0x03, 0x08,
+    ];
+    assert_eq!(apt, yubikey);
     let body = &apt[2..];
     // NIST SP 800-73-4 §3.1.1: outer 4F is the PIV AID/PIX, and 79 (coexistent
     // tag allocation authority) MUST wrap a nested 4F with the NIST RID — OpenSC's
@@ -306,8 +534,45 @@ fn select_returns_apt() {
         find_tag(taa, 0x4F).expect("nested 4F with NIST RID"),
         &[0xA0, 0x00, 0x00, 0x03, 0x08]
     );
-    assert_eq!(find_tag(body, 0x50).unwrap(), b"RS-Key PIV");
-    assert!(find_tag(body, 0xAC).is_some());
+}
+
+const INS_SELECT: u8 = 0xA4;
+
+/// A YubiKey 5.8.0's PIV has no SELECT of its own: every form the dispatcher hands
+/// it, by AID with a `P2` but `00` or `04`, by file id or by path, is `6D00`.
+#[test]
+fn a_select_inside_the_application_is_not_an_instruction() {
+    let rng = RefCell::new(TestRng(7));
+    let pres = RefCell::new(AlwaysConfirm);
+    let mut app = PivApplet::new(SERIAL, HASH, None, &rng, &pres);
+    let mut fs = new_fs();
+    select(&mut app, &mut fs);
+    verify_pin(&mut app, &mut fs);
+    let aid = &PIV_AID[..5];
+    let forms: [(u8, u8, &[u8]); 8] = [
+        (0x04, 0x01, aid),
+        (0x04, 0x01, &aid[..4]),
+        (0x04, 0x02, aid),
+        (0x04, 0x0C, aid),
+        (0x04, 0x01, &[]),
+        (0x00, 0x00, &[]),
+        (0x00, 0x00, &[0x3F, 0x00]),
+        (0x01, 0x01, &[0x5F, 0xC1]),
+    ];
+    for (p1, p2, data) in forms {
+        let (sw, body) = run(&mut app, &mut fs, INS_SELECT, p1, p2, data);
+        assert_eq!(
+            (sw, body.len()),
+            (Sw::INS_NOT_SUPPORTED, 0),
+            "{p1:02X} {p2:02X} {data:02X?}"
+        );
+        let held = run(&mut app, &mut fs, INS_VERIFY, 0, 0x80, &[]).0;
+        assert_eq!(
+            held,
+            Sw::OK,
+            "the PIN still holds after {p1:02X} {p2:02X} {data:02X?}"
+        );
+    }
 }
 
 #[test]
@@ -349,10 +614,10 @@ fn version_and_serial() {
     select(&mut app, &mut fs);
     let (sw, v) = run(&mut app, &mut fs, INS_VERSION, 0, 0, &[]);
     assert_eq!(sw, Sw::OK);
-    assert_eq!(v, vec![5, 7, 4]);
+    assert_eq!(v, vec![5, 8, 0]);
     let (sw, s) = run(&mut app, &mut fs, INS_YK_SERIAL, 0, 0, &[]);
     assert_eq!(sw, Sw::OK);
-    assert_eq!(s, rsk_mgmt::serial4(SERIAL).to_vec());
+    assert_eq!(s, rsk_sdk::serial4(SERIAL).to_vec());
 }
 
 /// SP 800-73-4 lists `6A80` for an undefined key reference and no `6A88` anywhere
@@ -792,6 +1057,7 @@ fn a_reference_change_takes_two_wire_forms_or_nothing() {
         serial_hash: &HASH,
         serial_id: &SERIAL,
         otp_key: None,
+        latched: false,
     };
     assert_eq!(
         change_reference(&dev, &mut fs, PinRef::Pin, &DEFAULT_PIN, short),
@@ -818,6 +1084,7 @@ fn a_poisoned_reference_keeps_every_exit_it_had() {
         serial_hash: &HASH,
         serial_id: &SERIAL,
         otp_key: None,
+        latched: false,
     };
     let rng = RefCell::new(TestRng(7));
     let pres = RefCell::new(AlwaysConfirm);
@@ -838,7 +1105,7 @@ fn a_poisoned_reference_keeps_every_exit_it_had() {
     let mut app = PivApplet::new(SERIAL, HASH, None, &rng, &pres);
     let mut fs = new_fs();
     select(&mut app, &mut fs);
-    put_pin_verifier(&dev, &mut fs, EF_PIN, short).unwrap();
+    put_pin_verifier(&dev, &mut fs, EF_PIN, short, None).unwrap();
     assert_eq!(
         run(&mut app, &mut fs, INS_VERIFY, 0, 0x80, &DEFAULT_PIN).0,
         Sw::retries(2),
@@ -867,7 +1134,7 @@ fn a_poisoned_reference_keeps_every_exit_it_had() {
     let mut fs = new_fs();
     let mut app = PivApplet::new(SERIAL, HASH, None, &rng, &pres);
     select(&mut app, &mut fs);
-    put_pin_verifier(&dev, &mut fs, EF_PUK, short).unwrap();
+    put_pin_verifier(&dev, &mut fs, EF_PUK, short, None).unwrap();
     auth_mgm(&mut app, &mut fs);
     verify_pin(&mut app, &mut fs);
     assert_eq!(run(&mut app, &mut fs, INS_SET_RETRIES, 3, 3, &[]).0, Sw::OK);
@@ -883,8 +1150,8 @@ fn a_poisoned_reference_keeps_every_exit_it_had() {
     let mut fs = new_fs();
     let mut app = PivApplet::new(SERIAL, HASH, None, &rng, &pres);
     select(&mut app, &mut fs);
-    put_pin_verifier(&dev, &mut fs, EF_PIN, short).unwrap();
-    put_pin_verifier(&dev, &mut fs, EF_PUK, short).unwrap();
+    put_pin_verifier(&dev, &mut fs, EF_PIN, short, None).unwrap();
+    put_pin_verifier(&dev, &mut fs, EF_PUK, short, None).unwrap();
     assert_eq!(
         run(&mut app, &mut fs, INS_RESET, 0, 0, &[]).0,
         Sw::WRONG_DATA,
@@ -922,17 +1189,18 @@ fn panel_pin_ops_match_host_wire() {
         serial_hash: &HASH,
         serial_id: &SERIAL,
         otp_key: None,
+        latched: false,
     };
 
     // pad_pin builds the 8-byte PIV wire form (matches the stored defaults).
-    assert_eq!(pad_pin(b"123456"), Some(DEFAULT_PIN));
-    assert_eq!(pad_pin(b"12345678"), Some(DEFAULT_PUK));
-    assert_eq!(pad_pin(b""), None);
-    assert_eq!(pad_pin(b"123456789"), None);
+    assert_eq!(pad_pin(b"123456").map(|p| *p.expose()), Some(DEFAULT_PIN));
+    assert_eq!(pad_pin(b"12345678").map(|p| *p.expose()), Some(DEFAULT_PUK));
+    assert!(pad_pin(b"").is_none());
+    assert!(pad_pin(b"123456789").is_none());
 
     // Panel change-PIN: "123456" -> "654321", both padded as the panel will.
-    let old = pad_pin(b"123456").unwrap();
-    let new = pad_pin(b"654321").unwrap();
+    let old = *pad_pin(b"123456").unwrap().expose();
+    let new = *pad_pin(b"654321").unwrap().expose();
     assert_eq!(
         change_reference(&dev, &mut fs, PinRef::Pin, &old, &new),
         Sw::OK
@@ -949,7 +1217,7 @@ fn panel_pin_ops_match_host_wire() {
     assert_eq!(sw, Sw::OK);
 
     // Wrong old PIN burns a retry and leaves the PIN unchanged.
-    let wrong = pad_pin(b"000000").unwrap();
+    let wrong = *pad_pin(b"000000").unwrap().expose();
     assert_eq!(
         change_reference(&dev, &mut fs, PinRef::Pin, &wrong, &old),
         Sw::new(0x63, 0xC2)
@@ -959,7 +1227,7 @@ fn panel_pin_ops_match_host_wire() {
     assert_eq!(sw, Sw::OK);
 
     // Panel change-PUK.
-    let newpuk = pad_pin(b"87654321").unwrap();
+    let newpuk = *pad_pin(b"87654321").unwrap().expose();
     assert_eq!(
         change_reference(&dev, &mut fs, PinRef::Puk, &DEFAULT_PUK, &newpuk),
         Sw::OK
@@ -971,12 +1239,12 @@ fn panel_pin_ops_match_host_wire() {
     }
     let (sw, _) = run(&mut app, &mut fs, INS_VERIFY, 0, 0x80, &new);
     assert_eq!(sw, Sw::PIN_BLOCKED);
-    let fresh = pad_pin(b"111111").unwrap();
+    let fresh = *pad_pin(b"111111").unwrap().expose();
     assert_eq!(unblock_pin_with_puk(&dev, &mut fs, &newpuk, &fresh), Sw::OK);
     let (sw, _) = run(&mut app, &mut fs, INS_VERIFY, 0, 0x80, &fresh);
     assert_eq!(sw, Sw::OK);
     // Wrong PUK on unblock burns a PUK retry.
-    let badpuk = pad_pin(b"00000000").unwrap();
+    let badpuk = *pad_pin(b"00000000").unwrap().expose();
     assert_eq!(
         unblock_pin_with_puk(&dev, &mut fs, &badpuk, &fresh),
         Sw::new(0x63, 0xC2)
@@ -997,6 +1265,7 @@ fn pin_protected_mgm_key_roundtrip() {
         serial_hash: &HASH,
         serial_id: &SERIAL,
         otp_key: None,
+        latched: false,
     };
     let get = |id: [u8; 3]| [0x5C, 0x03, id[0], id[1], id[2]];
     const PRINTED: [u8; 3] = [0x5F, 0xC1, 0x09];
@@ -1037,12 +1306,9 @@ fn pin_protected_mgm_key_roundtrip() {
     let host_key: [u8; 32] = printed[6..38].try_into().unwrap();
 
     // The synthesized key equals the sealed 0x9B auth key (single source).
-    let mut sealed = [0u8; 32];
-    assert_eq!(
-        seal::seal_read(&dev, &mut fs, key_fid(SLOT_CARDMGM), &mut sealed),
-        Ok(32)
-    );
-    assert_eq!(host_key, sealed);
+    let sealed = files::mgm_read(&dev, &mut fs).unwrap();
+    assert_eq!(sealed.policy, Some((ALGO_AES256, TOUCHPOLICY_NEVER)));
+    assert_eq!(host_key, sealed.key());
 
     // And the host-read key authenticates via AES-256 mutual auth.
     let (sw, wit) = run(
@@ -1097,6 +1363,7 @@ fn protect_mgm_preserves_timestamp_and_flags_drops_salt() {
         serial_hash: &HASH,
         serial_id: &SERIAL,
         otp_key: None,
+        latched: false,
     };
     let mut fs = new_fs();
     let mut inner = vec![PIVMAN_FLAGS_TAG, 0x01, 0x01];
@@ -1231,15 +1498,16 @@ fn the_pin_read_condition_objects_are_not_world_readable() {
         CARDHOLDER_IRIS_IMAGES_ID,
     ];
     // The controls include each gated id's immediate neighbours, so an off-by-one
-    // in `read_needs_pin` cannot pass. CHUID is a weak control on its own — it
-    // answers OK even when absent (the Windows synthesis) — hence the rest.
+    // in `read_needs_pin` cannot pass. CHUID and CCC are weak controls on their
+    // own — both answer OK even when absent (synthesized defaults) — hence the
+    // rest.
     let ungated = [
         CHUID_ID,
         0x5FC101u32,
         0x5FC102,
         0x5FC104,
         0x5FC105,
-        0x5FC107,
+        CCC_ID,
         0x5FC10A,
         0x5FC10B,
         0x5FC10C,
@@ -1331,6 +1599,7 @@ fn printed_information_round_trips_but_an_escrow_body_is_never_stored() {
         serial_hash: &HASH,
         serial_id: &SERIAL,
         otp_key: None,
+        latched: false,
     };
     let get = [0x5C, 0x03, 0x5F, 0xC1, 0x09];
     let printed = [TAG_DATA_OBJECT, 0x03, 0x41, 0x42, 0x43];
@@ -1394,9 +1663,8 @@ fn printed_information_round_trips_but_an_escrow_body_is_never_stored() {
             0x20
         ]
     );
-    let mut sealed = [0u8; 32];
-    let n = seal::seal_read(&dev, &mut fs, key_fid(SLOT_CARDMGM), &mut sealed).unwrap();
-    assert_eq!(&body[6..6 + n], &sealed[..n]);
+    let sealed = files::mgm_read(&dev, &mut fs).unwrap();
+    assert_eq!(&body[6..6 + sealed.key().len()], sealed.key());
     // …so a write of anything else is refused while it is live, rather than
     // acknowledged and hidden under it. (A YubiKey takes the write and loses the
     // escrowed key with it; that is the data loss we do not copy.)
@@ -1415,7 +1683,9 @@ fn printed_information_round_trips_but_an_escrow_body_is_never_stored() {
         run(&mut cold, &mut fs, INS_PUT_DATA, 0x3F, 0xFF, &wipe).0,
         Sw::OK
     );
-    mgm_clear_protected(&mut fs).unwrap();
+    if let Some((admin, len)) = escrow_revocation(&mut fs).unwrap() {
+        fs.put(EF_PIVMAN_DATA, &admin[..len]).unwrap();
+    }
     verify_pin(&mut cold, &mut fs);
     assert_eq!(
         run(&mut cold, &mut fs, INS_GET_DATA, 0x3F, 0xFF, &get).0,
@@ -2193,8 +2463,8 @@ fn get_data_clamps_oversized_stored_object() {
     let mut app = PivApplet::new(SERIAL, HASH, None, &rng, &pres);
     let mut fs = new_fs();
     select(&mut app, &mut fs);
-    // Plant a 2000-byte value at the 5FC100 object fid (0xD200), bypassing put_data.
-    let big = [0xABu8; 2000];
+    // Plant a value past MAX_OBJECT at the 5FC100 object fid (0xD200), bypassing put_data.
+    let big = [0xABu8; MAX_OBJECT + 100];
     fs.put(object_fid(0x5F_C1_00).unwrap(), &big).unwrap();
     let (sw, resp) = run(
         &mut app,
@@ -2206,7 +2476,7 @@ fn get_data_clamps_oversized_stored_object() {
     );
     assert_eq!(sw, Sw::OK, "oversized object must not panic");
     // 0x53 wrapper (tag + 3-byte long-form length) around exactly MAX_OBJECT
-    // bytes, not the planted 2000.
+    // bytes, not the planted value.
     assert_eq!(resp[0], 0x53);
     assert_eq!(resp.len(), 4 + MAX_OBJECT, "payload clamped to MAX_OBJECT");
 }
@@ -2229,6 +2499,17 @@ fn fips_refuses_3des_mgm_and_rsa1024() {
     let tmpl = [0xAC, 0x03, 0x80, 0x01, ALGO_RSA1024];
     let (sw, _) = run(&mut app, &mut fs, INS_ASYM_KEYGEN, 0x00, 0x9A, &tmpl);
     assert_eq!(sw, Sw::WRONG_DATA);
+    // The import is a second guard on the same rule, and the only other way a
+    // 1024-bit key could reach a slot.
+    use rsk_rsa::vectors::{P1024_HEX, Q1024_HEX, hex};
+    let (p, q) = (hex(P1024_HEX), hex(Q1024_HEX));
+    let mut imp = vec![0x01, p.len() as u8];
+    imp.extend_from_slice(&p);
+    imp.push(0x02);
+    imp.push(q.len() as u8);
+    imp.extend_from_slice(&q);
+    let (sw, _) = run(&mut app, &mut fs, INS_IMPORT_ASYM, ALGO_RSA1024, 0x9E, &imp);
+    assert_eq!(sw, Sw::WRONG_DATA);
     // AES management keys are unaffected.
     let mut msg = vec![ALGO_AES256, 0x9B, 32];
     msg.extend_from_slice(&[0x11; 32]);
@@ -2236,6 +2517,9 @@ fn fips_refuses_3des_mgm_and_rsa1024() {
     assert_eq!(sw, Sw::OK);
 }
 
+// 3DES is the subject here, not a fixture, and `fips-profile` refuses to install
+// one — that refusal is `fips_refuses_3des_mgm_and_rsa1024` above.
+#[cfg(not(feature = "fips-profile"))]
 #[test]
 fn mgm_3des_roundtrip() {
     let rng = RefCell::new(TestRng(7));
@@ -2281,6 +2565,34 @@ fn mgm_3des_roundtrip() {
     let mut expect = host_chal;
     rsk_crypto::des3_encrypt_block(&key24, &mut expect);
     assert_eq!(&resp[4..12], &expect);
+    select(&mut app, &mut fs);
+    let (sw, challenge) = run(
+        &mut app,
+        &mut fs,
+        INS_AUTHENTICATE,
+        ALGO_3DES,
+        0x9B,
+        &[0x7C, 0x02, 0x81, 0x00],
+    );
+    assert_eq!(sw, Sw::OK);
+    assert_eq!(&challenge[..4], &[0x7C, 0x0A, 0x81, 0x08]);
+    let mut encrypted: [u8; 8] = challenge[4..12].try_into().unwrap();
+    rsk_crypto::des3_encrypt_block(&key24, &mut encrypted);
+    let mut response = vec![0x7C, 0x0A, 0x82, 0x08];
+    response.extend_from_slice(&encrypted);
+    assert_eq!(
+        run(
+            &mut app,
+            &mut fs,
+            INS_AUTHENTICATE,
+            ALGO_3DES,
+            0x9B,
+            &response
+        )
+        .0,
+        Sw::OK
+    );
+    assert!(app.sess.has_mgm);
 }
 
 #[test]
@@ -2940,7 +3252,7 @@ fn a_key_operation_that_fails_still_spends_the_freshness() {
         (SLOT_SIGNATURE, ALGO_ECCP256),
         (SLOT_AUTHENTICATION, ALGO_ECCP256),
         (SLOT_KEYMGM, ALGO_ECCP256),
-        (0x82, ALGO_RSA1024),
+        (0x82, ALGO_RSA_FIXTURE),
     ] {
         assert_eq!(
             run(
@@ -2973,7 +3285,7 @@ fn a_key_operation_that_fails_still_spends_the_freshness() {
             &mut app,
             &mut fs,
             INS_AUTHENTICATE,
-            ALGO_RSA1024,
+            ALGO_RSA_FIXTURE,
             0x82,
             &short
         )
@@ -3093,8 +3405,10 @@ fn a_legacy_default_pin_policy_byte_resolves_at_use_time() {
     );
 }
 
+/// A YubiKey's GENERATE writes no certificate and neither does this one: the slot's
+/// object stays absent, whatever the algorithm, until a host puts one there.
 #[test]
-fn cert_object_is_wrapped_and_parses() {
+fn generate_writes_no_certificate() {
     let rng = RefCell::new(TestRng(7));
     let pres = RefCell::new(AlwaysConfirm);
     let mut app = PivApplet::new(SERIAL, HASH, None, &rng, &pres);
@@ -3102,40 +3416,23 @@ fn cert_object_is_wrapped_and_parses() {
     select(&mut app, &mut fs);
     auth_mgm(&mut app, &mut fs);
     verify_pin(&mut app, &mut fs);
-    let (sw, resp) = run(
-        &mut app,
-        &mut fs,
-        INS_ASYM_KEYGEN,
-        0,
-        0x9A,
-        &gen_template(ALGO_ECCP256),
-    );
-    assert_eq!(sw, Sw::OK);
-    let point = ec_point_of(&resp);
-    let (sw, obj) = run(
-        &mut app,
-        &mut fs,
-        INS_GET_DATA,
-        0x3F,
-        0xFF,
-        &[0x5C, 0x03, 0x5F, 0xC1, 0x05],
-    );
-    assert_eq!(sw, Sw::OK);
-    let body = find_tag(&obj, 0x53).unwrap();
-    let cert = find_tag(body, 0x70).unwrap();
-    assert_eq!(find_tag(body, 0x71).unwrap(), &[0x00]);
-    let (_, parsed) = x509_parser::parse_x509_certificate(cert).unwrap();
-    assert!(
-        parsed
-            .subject()
-            .to_string()
-            .contains("CN=RS-Key PIV Slot 9A")
-    );
-    // Self-signature verifies against the slot public key.
-    let digest: [u8; 32] = sha2::Sha256::digest(parsed.tbs_certificate.as_ref()).into();
-    let vk = p256::ecdsa::VerifyingKey::from_sec1_bytes(&point).unwrap();
-    let sig = p256::ecdsa::Signature::from_der(&parsed.signature_value.data).unwrap();
-    vk.verify_prehash(&digest, &sig).unwrap();
+    for (slot, algo, object) in [
+        (0x9A, ALGO_ECCP256, 0x05),
+        (0x9C, ALGO_ECCP384, 0x0A),
+        (0x9D, ALGO_X25519, 0x0B),
+        (0x9E, ALGO_ED25519, 0x01),
+    ] {
+        let template = gen_template(algo);
+        let (sw, _) = run(&mut app, &mut fs, INS_ASYM_KEYGEN, 0, slot, &template);
+        assert_eq!(sw, Sw::OK, "{slot:02X}");
+        let read = [0x5C, 0x03, 0x5F, 0xC1, object];
+        let (sw, _) = run(&mut app, &mut fs, INS_GET_DATA, 0x3F, 0xFF, &read);
+        assert_eq!(
+            sw,
+            Sw::FILE_NOT_FOUND,
+            "{slot:02X}/{algo:02X} got a certificate"
+        );
+    }
 }
 
 #[test]
@@ -3169,14 +3466,10 @@ fn retired_slot_generate_then_cert_roundtrip() {
     );
     assert_eq!(sw, Sw::OK, "GENERATE into retired R1 must succeed");
 
-    // Our GENERATE auto-writes a self-signed cert → the slot must read occupied.
-    let (sw, obj) = run(&mut app, &mut fs, INS_GET_DATA, 0x3F, 0xFF, &get_r1);
-    assert_eq!(
-        sw,
-        Sw::OK,
-        "retired slot cert must be readable after GENERATE"
-    );
-    assert!(find_tag(&obj, 0x53).is_some());
+    // GENERATE writes no certificate, as a YubiKey's does not: the slot reads free
+    // until age-plugin writes its own, which it does next.
+    let (sw, _) = run(&mut app, &mut fs, INS_GET_DATA, 0x3F, 0xFF, &get_r1);
+    assert_eq!(sw, Sw::FILE_NOT_FOUND);
 
     // age-plugin then PUT DATA its own self-signed cert (carrying the age OID).
     // A real P-256 age cert is ~400 bytes, so the 0x70/0x53 lengths are long-form
@@ -3205,7 +3498,7 @@ fn retired_slot_generate_then_cert_roundtrip() {
     let (sw, _) = run(&mut app, &mut fs, INS_PUT_DATA, 0x3F, 0xFF, &put);
     assert_eq!(sw, Sw::OK, "PUT DATA of the age cert must succeed");
 
-    // The slot must still read occupied, now with the age cert.
+    // The slot reads occupied now, with the age cert.
     let (sw, obj2) = run(&mut app, &mut fs, INS_GET_DATA, 0x3F, 0xFF, &get_r1);
     assert_eq!(
         sw,
@@ -3293,11 +3586,10 @@ fn attestation_chains_to_f9() {
     assert_eq!(sw, Sw::WRONG_DATA);
 }
 
-/// Generate an Ed25519 key, sign through GENERAL AUTHENTICATE and check the
-/// self-signed certificate carries the RFC 8410 SPKI and a valid PureEdDSA
-/// self-signature over the raw TBS.
+/// Generate an Ed25519 key, sign through GENERAL AUTHENTICATE, and find the key in
+/// its attestation statement as an RFC 8410 SPKI.
 #[test]
-fn ed25519_generate_sign_and_self_signed_cert() {
+fn ed25519_generate_sign_and_attested_spki() {
     let rng = RefCell::new(TestRng(7));
     let pres = RefCell::new(AlwaysConfirm);
     let mut app = PivApplet::new(SERIAL, HASH, None, &rng, &pres);
@@ -3345,30 +3637,13 @@ fn ed25519_generate_sign_and_self_signed_cert() {
     vk.verify_strict(&message, &ed25519_dalek::Signature::from_bytes(&sigbytes))
         .unwrap();
 
-    // The self-signed cert parses, names the slot and self-verifies.
-    let (sw, obj) = run(
-        &mut app,
-        &mut fs,
-        INS_GET_DATA,
-        0x3F,
-        0xFF,
-        &[0x5C, 0x03, 0x5F, 0xC1, 0x05],
-    );
+    // The attestation statement carries the key as an RFC 8410 SPKI.
+    let (sw, att) = run(&mut app, &mut fs, INS_ATTESTATION, 0x9A, 0, &[]);
     assert_eq!(sw, Sw::OK);
-    let cert = find_tag(find_tag(&obj, 0x53).unwrap(), 0x70).unwrap();
-    let (_, parsed) = x509_parser::parse_x509_certificate(cert).unwrap();
-    assert!(
-        parsed
-            .subject()
-            .to_string()
-            .contains("CN=RS-Key PIV Slot 9A")
-    );
-    let csig: [u8; 64] = parsed.signature_value.data.as_ref().try_into().unwrap();
-    vk.verify_strict(
-        parsed.tbs_certificate.as_ref(),
-        &ed25519_dalek::Signature::from_bytes(&csig),
-    )
-    .unwrap();
+    let (_, parsed) = x509_parser::parse_x509_certificate(&att).unwrap();
+    let spki = &parsed.tbs_certificate.subject_pki;
+    assert_eq!(spki.algorithm.algorithm.to_id_string(), "1.3.101.112");
+    assert_eq!(spki.subject_public_key.data.as_ref(), &point[..]);
 }
 
 /// A key slot whose metadata is shorter than the [algo, pin, touch] header
@@ -3447,7 +3722,7 @@ fn general_auth_rejects_short_meta() {
     assert_eq!(sw, Sw::OK);
 }
 
-/// Generate an X25519 key: it gets no self-signed certificate (it can't sign),
+/// Generate an X25519 key: it gets no certificate, like every generated key,
 /// and GENERAL AUTHENTICATE exponentiation (`ykman calculate-secret`) agrees a
 /// shared secret that matches the host side.
 #[test]
@@ -3493,6 +3768,86 @@ fn x25519_generate_has_no_cert_and_agrees() {
     let cardpk: [u8; 32] = card_point.as_slice().try_into().unwrap();
     let expected = x25519_dalek::x25519(host_scalar, cardpk);
     assert_eq!(shared, &expected[..]);
+}
+
+#[test]
+fn x25519_agreement_refuses_a_small_order_peer() {
+    // A YubiKey 5.8.0's PIV answers 6A80 to all seven small-order encodings;
+    // `rsk-ec` walks the whole list, and u = 0 and u = 1 stand for it here.
+    let rng = RefCell::new(TestRng(7));
+    let pres = RefCell::new(AlwaysConfirm);
+    let mut app = PivApplet::new(SERIAL, HASH, None, &rng, &pres);
+    let mut fs = new_fs();
+    select(&mut app, &mut fs);
+    auth_mgm(&mut app, &mut fs);
+    verify_pin(&mut app, &mut fs);
+    let template = gen_template(ALGO_X25519);
+    let (sw, _) = run(&mut app, &mut fs, INS_ASYM_KEYGEN, 0, 0x9D, &template);
+    assert_eq!(sw, Sw::OK);
+
+    let mut one = [0u8; 32];
+    one[0] = 1;
+    for u in [[0u8; 32], one] {
+        let mut msg = vec![0x7C, 0x22, 0x85, 0x20];
+        msg.extend_from_slice(&u);
+        let (sw, out) = run(&mut app, &mut fs, INS_AUTHENTICATE, ALGO_X25519, 0x9D, &msg);
+        assert_eq!(sw, Sw::WRONG_DATA, "a small-order peer must answer 6A80");
+        assert!(out.is_empty(), "a refused agreement must return no data");
+    }
+}
+
+#[test]
+fn ecdh_refuses_a_compressed_or_prefixed_peer() {
+    // A YubiKey 5.8.0's PIV answers 6A80 to a compressed or compact P-256 point and
+    // to an X25519 u behind the 0x40 prefix, though every one is a good point.
+    let rng = RefCell::new(TestRng(7));
+    let pres = RefCell::new(AlwaysConfirm);
+    let mut app = PivApplet::new(SERIAL, HASH, None, &rng, &pres);
+    let mut fs = new_fs();
+    select(&mut app, &mut fs);
+    auth_mgm(&mut app, &mut fs);
+    verify_pin(&mut app, &mut fs);
+
+    let template = gen_template(ALGO_ECCP256);
+    let (sw, _) = run(&mut app, &mut fs, INS_ASYM_KEYGEN, 0, 0x9D, &template);
+    assert_eq!(sw, Sw::OK);
+    use p256::elliptic_curve::sec1::ToSec1Point;
+    let host = p256::SecretKey::from_slice(&[7u8; 32]).unwrap();
+    let compressed = host.public_key().to_sec1_point(true);
+    let mut compact = compressed.as_bytes().to_vec();
+    compact[0] = 0x05;
+    for point in [compressed.as_bytes(), compact.as_slice()] {
+        let mut msg = vec![0x7C, 0x25, 0x82, 0x00, 0x85, 0x21];
+        msg.extend_from_slice(point);
+        let (sw, out) = run(
+            &mut app,
+            &mut fs,
+            INS_AUTHENTICATE,
+            ALGO_ECCP256,
+            0x9D,
+            &msg,
+        );
+        assert_eq!(
+            sw,
+            Sw::WRONG_DATA,
+            "P-256 peer {point:02x?} must answer 6A80"
+        );
+        assert!(out.is_empty());
+    }
+
+    let template = gen_template(ALGO_X25519);
+    let (sw, _) = run(&mut app, &mut fs, INS_ASYM_KEYGEN, 0, 0x9D, &template);
+    assert_eq!(sw, Sw::OK);
+    let host_u = x25519_dalek::x25519([0x33u8; 32], x25519_dalek::X25519_BASEPOINT_BYTES);
+    let mut msg = vec![0x7C, 0x23, 0x85, 0x21, 0x40];
+    msg.extend_from_slice(&host_u);
+    let (sw, out) = run(&mut app, &mut fs, INS_AUTHENTICATE, ALGO_X25519, 0x9D, &msg);
+    assert_eq!(
+        sw,
+        Sw::WRONG_DATA,
+        "a 0x40-prefixed X25519 u must answer 6A80"
+    );
+    assert!(out.is_empty());
 }
 
 /// An imported private scalar is exactly the field length or it is not that
@@ -3778,13 +4133,14 @@ fn on_device_rsa_stores_into_empty_retired_slot() {
         serial_hash: &HASH,
         serial_id: &SERIAL,
         otp_key: None,
+        latched: false,
     };
-    let key = rsk_openpgp::keys::generate_rsa(&mut TestRng(99), 1024).unwrap();
+    let key = rsk_rsa::generate_rsa(&mut crate::RsaRng(&mut TestRng(99)), 1024).unwrap();
     let slot = info::next_free_retired(&mut fs).unwrap();
     assert!(info::store_retired_rsa(&dev, &mut fs, &mut TestRng(5), slot, &key).is_ok());
-    // Reads back like a host-generated RSA slot: key + cert present, RSA meta, generated.
+    // Reads back like a host-generated RSA slot: a key, no certificate, RSA meta, generated.
     assert!(fs.has_key(key_fid(slot)));
-    assert!(fs.has_data(cert_fid_for_slot(slot).unwrap()));
+    assert!(!fs.has_data(cert_fid_for_slot(slot).unwrap()));
     let mut meta = [0u8; 8];
     let n = fs.meta_find(key_fid(slot).get(), &mut meta).unwrap();
     assert!(n >= 4);
@@ -3797,9 +4153,9 @@ fn on_device_rsa_stores_into_empty_retired_slot() {
     );
 }
 
-/// Buffer-sizing proof for the largest key: a real RSA-4096 key seals, gets a self-signed
-/// cert that fits `MAX_CERT` and parses, and reads back as RSA-4096. Slow on host
-/// (num-bigint, no asm), so `#[ignore]`d — run with `--ignored`.
+/// Buffer-sizing proof for the largest key: a real RSA-4096 key seals, its attestation
+/// statement fits `MAX_CERT` and parses, and it reads back as RSA-4096.
+/// Run the slow full-width generation with `--ignored`.
 #[test]
 #[ignore = "full on-host RSA-4096 keygen — slow; run with --ignored"]
 fn on_device_rsa4096_buffers_round_trip() {
@@ -3812,20 +4168,20 @@ fn on_device_rsa4096_buffers_round_trip() {
         serial_hash: &HASH,
         serial_id: &SERIAL,
         otp_key: None,
+        latched: false,
     };
-    let key = rsk_openpgp::keys::generate_rsa(&mut TestRng(99), 4096).unwrap();
+    let key = rsk_rsa::generate_rsa(&mut crate::RsaRng(&mut TestRng(99)), 4096).unwrap();
     let slot = info::next_free_retired(&mut fs).unwrap();
     assert!(info::store_retired_rsa(&dev, &mut fs, &mut TestRng(5), slot, &key).is_ok());
     let mut meta = [0u8; 8];
     fs.meta_find(key_fid(slot).get(), &mut meta).unwrap();
     assert_eq!(meta[0], ALGO_RSA4096);
-    // The self-signed cert fits MAX_CERT (the DER writer is bounds-checked) and parses; its
-    // SPKI carries the 4096-bit key (≈526-byte RSAPublicKey, far larger than a 2048's ≈270).
-    let mut obj = [0u8; 2048];
-    let n = fs.read(cert_fid_for_slot(slot).unwrap(), &mut obj).unwrap();
-    let cert = find_tag(&obj[..n], 0x70).unwrap();
-    let (_, parsed) = x509_parser::parse_x509_certificate(cert).unwrap();
-    assert!(parsed.subject().to_string().contains("Slot"));
+    // The statement fits MAX_CERT (the DER writer is bounds-checked) and parses; its SPKI
+    // carries the 4096-bit key (≈526-byte RSAPublicKey, far larger than a 2048's ≈270).
+    let (sw, att) = run(&mut app, &mut fs, INS_ATTESTATION, slot, 0, &[]);
+    assert_eq!(sw, Sw::OK);
+    let (_, parsed) = x509_parser::parse_x509_certificate(&att).unwrap();
+    assert!(parsed.subject().to_string().contains("Attestation"));
     assert!(
         parsed
             .tbs_certificate
@@ -3899,6 +4255,9 @@ fn ecdh_on_key_management_slot() {
     assert_eq!(shared, host_shared.raw_secret_bytes().as_slice());
 }
 
+// The 1024-bit round trip itself; the profile that will not generate one asserts
+// the refusal instead.
+#[cfg(not(feature = "fips-profile"))]
 #[test]
 fn rsa1024_keygen_sign_verify_and_metadata() {
     let rng = RefCell::new(TestRng(7));
@@ -3951,19 +4310,22 @@ fn rsa1024_keygen_sign_verify_and_metadata() {
     let dyn_auth = find_tag(&out, 0x7C).unwrap();
     let sig = find_tag(dyn_auth, 0x82).unwrap().to_vec();
     assert_eq!(sig.len(), 128);
-    // Verify the raw op: sig^e mod n must reproduce the EM (the leading
-    // 0x00 is dropped by to_bytes_be).
-    let n = rsa::BigUint::from_bytes_be(n_bytes);
-    let m = rsa::BigUint::from_bytes_be(&sig).modpow(&rsa::BigUint::from(65537u32), &n);
-    assert_eq!(m.to_bytes_be(), em[1..]);
+    // Verify the raw op: sig^e mod n must reproduce the EM the host built.
+    let mut signed = di.to_vec();
+    signed.extend_from_slice(&digest);
+    assert!(rsk_rsa::verify::verify_pkcs1v15(
+        n_bytes,
+        rsk_rsa::RSA_PUB_EXP_BE,
+        &signed,
+        &sig
+    ));
     // Metadata exposes the same modulus.
     let (sw, md) = run(&mut app, &mut fs, INS_GET_METADATA, 0, 0x9A, &[]);
     assert_eq!(sw, Sw::OK);
     let pk = find_tag(&md, 0x04).unwrap();
     assert_eq!(find_tag(pk, 0x81).unwrap(), n_bytes);
-    // The self-signed RSA certificate parses, names the slot and is signed
-    // sha256WithRSAEncryption.
-    let (sw, obj) = run(
+    // No certificate: a YubiKey's GENERATE writes none, RSA's included.
+    let (sw, _) = run(
         &mut app,
         &mut fs,
         INS_GET_DATA,
@@ -3971,19 +4333,7 @@ fn rsa1024_keygen_sign_verify_and_metadata() {
         0xFF,
         &[0x5C, 0x03, 0x5F, 0xC1, 0x05],
     );
-    assert_eq!(sw, Sw::OK);
-    let cert = find_tag(find_tag(&obj, 0x53).unwrap(), 0x70).unwrap();
-    let (_, parsed) = x509_parser::parse_x509_certificate(cert).unwrap();
-    assert!(
-        parsed
-            .subject()
-            .to_string()
-            .contains("CN=RS-Key PIV Slot 9A")
-    );
-    assert_eq!(
-        parsed.signature_algorithm.algorithm.to_id_string(),
-        "1.2.840.113549.1.1.11"
-    );
+    assert_eq!(sw, Sw::FILE_NOT_FOUND);
     // RSA-slot attestation: the P-384 F9 key signs with ecdsa-with-SHA256.
     let (sw, att) = run(&mut app, &mut fs, INS_ATTESTATION, 0x9A, 0, &[]);
     assert_eq!(sw, Sw::OK);
@@ -3994,6 +4344,8 @@ fn rsa1024_keygen_sign_verify_and_metadata() {
     );
 }
 
+// Same: the vector this checks the import path against is a 1024-bit key.
+#[cfg(not(feature = "fips-profile"))]
 #[test]
 fn rsa_import_and_sign() {
     let rng = RefCell::new(TestRng(7));
@@ -4003,14 +4355,10 @@ fn rsa_import_and_sign() {
     select(&mut app, &mut fs);
     auth_mgm(&mut app, &mut fs);
     verify_pin(&mut app, &mut fs);
-    let key = {
-        let mut krng = TestRng(99);
-        rsk_openpgp::keys::generate_rsa(&mut krng, 1024).unwrap()
-    };
-    use rsa::traits::PrivateKeyParts as _;
-    let primes = key.primes();
-    let p = primes[0].to_bytes_be();
-    let q = primes[1].to_bytes_be();
+    // A fixed RSA-1024 key, so the import path is checked against a modulus
+    // OpenSSL computed rather than against whatever our own keygen just made.
+    use rsk_rsa::vectors::{N1024_HEX, P1024_HEX, Q1024_HEX, hex};
+    let (p, q) = (hex(P1024_HEX), hex(Q1024_HEX));
     let mut imp = vec![0x01, p.len() as u8];
     imp.extend_from_slice(&p);
     imp.push(0x02);
@@ -4021,10 +4369,9 @@ fn rsa_import_and_sign() {
     let (sw, md) = run(&mut app, &mut fs, INS_GET_METADATA, 0, 0x9E, &[]);
     assert_eq!(sw, Sw::OK);
     assert_eq!(find_tag(&md, 0x03).unwrap(), &[ORIGIN_IMPORTED]);
-    use rsa::traits::PublicKeyParts as _;
     assert_eq!(
         find_tag(find_tag(&md, 0x04).unwrap(), 0x81).unwrap(),
-        key.n().to_bytes_be()
+        hex(N1024_HEX)
     );
 }
 
@@ -4128,6 +4475,54 @@ fn chuid_synthesized_on_fresh_card() {
 }
 
 #[test]
+fn ccc_synthesized_on_fresh_card_and_put_wins() {
+    // The CCC is mandatory (SP 800-73-4 pt1 §3.1.1). A card that answers 6A82
+    // for it made a Windows certificate login fail with "the keyset does not
+    // exist" when CAPI opened the key container; a fresh card serves the
+    // synthesized default, and a host PUT still overrides it.
+    let rng = RefCell::new(TestRng(7));
+    let pres = RefCell::new(AlwaysConfirm);
+    let mut app = PivApplet::new(SERIAL, HASH, None, &rng, &pres);
+    let mut fs = new_fs();
+    select(&mut app, &mut fs);
+    let (sw, obj) = run(
+        &mut app,
+        &mut fs,
+        INS_GET_DATA,
+        0x3F,
+        0xFF,
+        &[0x5C, 0x03, 0x5F, 0xC1, 0x07],
+    );
+    assert_eq!(sw, Sw::OK);
+    // The wire anchor, as a literal: routing through the arm is not enough to
+    // pin the bytes (see ccc_tests.rs for the shape's Table 8 derivation).
+    assert_eq!(
+        find_tag(&obj, 0x53).unwrap(),
+        &[0xF0, 0x00, 0xF1, 0x00, 0xF2, 0x00, 0xF5, 0x01, 0x10]
+    );
+    // A host-written CCC persists at the same fid and wins the read (PUT DATA
+    // needs the management key, as for every object).
+    auth_mgm(&mut app, &mut fs);
+    let host = [0xF5u8, 0x01, 0x10, 0xFE, 0x00];
+    let mut put = vec![0x5C, 0x03, 0x5F, 0xC1, 0x07, 0x53, host.len() as u8];
+    put.extend_from_slice(&host);
+    assert_eq!(
+        run(&mut app, &mut fs, INS_PUT_DATA, 0x3F, 0xFF, &put).0,
+        Sw::OK
+    );
+    let (sw, obj) = run(
+        &mut app,
+        &mut fs,
+        INS_GET_DATA,
+        0x3F,
+        0xFF,
+        &[0x5C, 0x03, 0x5F, 0xC1, 0x07],
+    );
+    assert_eq!(sw, Sw::OK);
+    assert_eq!(find_tag(&obj, 0x53).unwrap(), &host);
+}
+
+#[test]
 fn pin_metadata_shapes() {
     let rng = RefCell::new(TestRng(7));
     let pres = RefCell::new(AlwaysConfirm);
@@ -4179,6 +4574,7 @@ fn the_management_slot_reports_one_pin_policy_in_every_state() {
         serial_hash: &HASH,
         serial_id: &SERIAL,
         otp_key: None,
+        latched: false,
     };
     select(&mut app, &mut fs);
     let policy = |app: &mut PivApplet, fs: &mut Fs<RamStorage>| -> Vec<u8> {
@@ -4241,6 +4637,7 @@ fn the_management_slot_reports_one_touch_policy_in_every_state() {
         serial_hash: &HASH,
         serial_id: &SERIAL,
         otp_key: None,
+        latched: false,
     };
     let mut app = PivApplet::new(SERIAL, HASH, None, &rng, &pres);
     let mut fs = new_fs();
@@ -4335,6 +4732,7 @@ fn protecting_the_management_key_keeps_a_gate_the_owner_raised() {
         serial_hash: &HASH,
         serial_id: &SERIAL,
         otp_key: None,
+        latched: false,
     };
     let touch = |md: &[u8]| find_tag(md, 0x02).unwrap()[1];
     let meta = |app: &mut PivApplet, fs: &mut Fs<RamStorage>| -> Vec<u8> {
@@ -4419,7 +4817,8 @@ fn move_and_delete_key() {
         &gen_template(ALGO_ECCP256),
     );
     assert_eq!(sw, Sw::OK);
-    // Move 9A → retired 0x82.
+    // A host's certificate for it in 9A, then move 9A → retired 0x82.
+    put_cert(&mut app, &mut fs, 0x05, 0xC5);
     let (sw, _) = run(&mut app, &mut fs, INS_MOVE_KEY, 0x82, 0x9A, &[]);
     assert_eq!(sw, Sw::OK);
     let (sw, _) = run(&mut app, &mut fs, INS_GET_METADATA, 0, 0x9A, &[]);
@@ -4427,7 +4826,7 @@ fn move_and_delete_key() {
     let (sw, md) = run(&mut app, &mut fs, INS_GET_METADATA, 0, 0x82, &[]);
     assert_eq!(sw, Sw::OK);
     assert_eq!(find_tag(&md, 0x01).unwrap(), &[ALGO_ECCP256]);
-    // The certificate object moved with it.
+    // The certificate stays in 9A's object: a move carries none.
     let (sw, _) = run(
         &mut app,
         &mut fs,
@@ -4436,7 +4835,7 @@ fn move_and_delete_key() {
         0xFF,
         &[0x5C, 0x03, 0x5F, 0xC1, 0x05],
     );
-    assert_eq!(sw, Sw::FILE_NOT_FOUND);
+    assert_eq!(sw, Sw::OK);
     let (sw, _) = run(
         &mut app,
         &mut fs,
@@ -4445,7 +4844,7 @@ fn move_and_delete_key() {
         0xFF,
         &[0x5C, 0x03, 0x5F, 0xC1, 0x0D],
     );
-    assert_eq!(sw, Sw::OK);
+    assert_eq!(sw, Sw::FILE_NOT_FOUND);
     // Retired → active works too — the trip is not one-way. Measured on a
     // YubiKey 5.7.4: 82 → 9A, 9A → 82 and 82 → 9C all answer 9000, three runs.
     let (sw, _) = run(&mut app, &mut fs, INS_MOVE_KEY, 0x9A, 0x82, &[]);
@@ -4510,8 +4909,22 @@ fn the_attestation_identity_is_not_host_replaceable() {
             &scalar
         )
         .0,
-        Sw::INCORRECT_P1P2,
+        Sw::WRONG_DATA,
         "IMPORT at F9"
+    );
+    // The control: the body is a key this card takes, so that `6A80` is the slot's.
+    assert_eq!(
+        run(
+            &mut app,
+            &mut fs,
+            INS_IMPORT_ASYM,
+            ALGO_ECCP384,
+            0x82,
+            &scalar
+        )
+        .0,
+        Sw::OK,
+        "the same key into 82"
     );
     let mut cert = vec![TAG_DATA_PATH, 0x03, 0x5F, 0xFF, 0x01, TAG_DATA_OBJECT, 0x03];
     cert.extend_from_slice(&[0x41, 0x42, 0x43]);
@@ -4568,18 +4981,27 @@ fn the_attestation_identity_is_not_host_replaceable() {
         .0,
         Sw::OK
     );
-    assert_eq!(
-        run(
-            &mut app,
-            &mut fs,
-            INS_ATTESTATION,
-            SLOT_AUTHENTICATION,
-            0,
-            &[]
-        )
-        .0,
-        Sw::OK
+    let (sw, att) = run(
+        &mut app,
+        &mut fs,
+        INS_ATTESTATION,
+        SLOT_AUTHENTICATION,
+        0,
+        &[],
     );
+    assert_eq!(sw, Sw::OK);
+    // …signed by the key F9's certificate names: the metadata above is a cache, and
+    // a key written under it would not show there.
+    let f9cert = find_tag(find_tag(&obj, 0x53).unwrap(), 0x70).unwrap();
+    let (_, f9) = x509_parser::parse_x509_certificate(f9cert).unwrap();
+    let spk = &f9.tbs_certificate.subject_pki.subject_public_key.data;
+    let vk = p384::ecdsa::VerifyingKey::from_sec1_bytes(spk).unwrap();
+    let (_, att_cert) = x509_parser::parse_x509_certificate(&att).unwrap();
+    let digest: [u8; 32] = sha2::Sha256::digest(att_cert.tbs_certificate.as_ref()).into();
+    let sig = p384::ecdsa::Signature::from_der(&att_cert.signature_value.data).unwrap();
+    use p384::ecdsa::signature::hazmat::PrehashVerifier as _;
+    vk.verify_prehash(&digest, &sig)
+        .expect("F9's certificate does not verify the attestation");
 }
 
 /// `GET METADATA F9` answered `6A88` — "referenced data not found" — on a card
@@ -4686,7 +5108,7 @@ fn move_key_same_slot_rejected() {
     );
     assert_eq!(sw, Sw::OK);
     let (sw, _) = run(&mut app, &mut fs, INS_MOVE_KEY, 0x9A, 0x9A, &[]);
-    assert_eq!(sw, Sw::INCORRECT_P1P2);
+    assert_eq!(sw, Sw::WRONG_DATA);
     // The key survives the rejected self-move.
     let (sw, md) = run(&mut app, &mut fs, INS_GET_METADATA, 0, 0x9A, &[]);
     assert_eq!(sw, Sw::OK);
@@ -4853,9 +5275,21 @@ fn reset_sweeps_more_files_than_one_batch() {
         );
         assert_eq!(sw, Sw::OK);
     }
+    // Read off the sweep, not copied: this guard named an `8 × 32` budget the
+    // sweep stopped having (progress is counted in DELETED FILES now, against
+    // `RESET_MAX_DELETES`), so it held a number nothing could move and left the
+    // wrap it is here for free to slide out from under the fill.
+    //
+    // Counted over the SECRETS phase, which is the one that wraps: `wipe_piv`
+    // sweeps the two predicates separately, and the four gate fids ride in the
+    // total without ever being in the same batch as these.
+    let secrets = piv_fids(&mut fs)
+        .into_iter()
+        .filter(|fid| !files::is_piv_gate_fid(*fid))
+        .count();
     assert!(
-        piv_fids(&mut fs).len() > 256,
-        "the fill must exceed the old 8x32 sweep budget"
+        secrets > files::SWEEP_BATCH,
+        "the fill no longer spans more than one sweep batch: {secrets} secret fids"
     );
 
     // Block both references, then RESET.
@@ -4948,11 +5382,9 @@ fn the_bit_group_template_is_not_an_alias_of_a_data_object() {
         Sw::FILE_NOT_FOUND,
         "7F61 after writing 5FC1B6"
     );
-    // Both cards refuse the `5C`-form write to `7F61` — this pins `put_data`'s
-    // own 3-byte-path guard, not the map, and it passes with the alias restored.
-    // It is here because it is why the alias was only ever reachable from the
-    // other end. (A *bare* `7F 61 …` body is a different encoding and lands on
-    // the acknowledged-not-stored arm.)
+    // Both cards refuse the `5C`-form write to `7F61`. That pins `put_data`'s own
+    // path guard, not the map (it passes with the alias restored), and is why the
+    // alias was only reachable from the other end. A bare `7F 61` body is `6A80`.
     let mut bad = bitgt.to_vec();
     bad.extend_from_slice(&[TAG_DATA_OBJECT, 0x02, 0x42, 0x42]);
     assert_eq!(
@@ -5065,12 +5497,17 @@ fn an_object_id_is_its_whole_value() {
     assert_eq!(data_object_fid(0xEF), Some(0xD2EF));
     assert_eq!(data_object_fid(0xF0), None);
     assert_eq!(data_object_fid(0xF1), None);
+    // 5FC1F1 is an object of its own, stored in the pool as a YubiKey stores it, and
+    // never a second door to the attestation certificate.
     let mut over = vec![TAG_DATA_PATH, 0x03, 0x5F, 0xC1, 0xF1, TAG_DATA_OBJECT, 0x03];
     over.extend_from_slice(b"XXX");
     assert_eq!(
         run(&mut app, &mut fs, INS_PUT_DATA, 0x3F, 0xFF, &over).0,
-        Sw::WRONG_DATA,
-        "5FC1F1 must not be a second door to the attestation certificate"
+        Sw::OK
+    );
+    assert_eq!(
+        run(&mut app, &mut fs, INS_GET_DATA, 0x3F, 0xFF, &over[..5]),
+        (Sw::OK, vec![TAG_DATA_OBJECT, 0x03, b'X', b'X', b'X'])
     );
     let (sw, still) = run(&mut app, &mut fs, INS_GET_DATA, 0x3F, 0xFF, &exact);
     assert_eq!(sw, Sw::OK);
@@ -5083,6 +5520,7 @@ fn reset_reports_failure_when_the_sweep_cannot_converge() {
         serial_hash: &HASH,
         serial_id: &SERIAL,
         otp_key: None,
+        latched: false,
     };
     let mut fs = Fs::new(StubbornStorage(RamStorage::new()));
     fs.scan();
@@ -5268,41 +5706,23 @@ fn reset_converges_over_multi_version_stuffing() {
     assert_eq!(sw, Sw::OK);
 }
 
-/// `Storage` whose enumeration is truncated by a flash read fault: it yields
-/// nothing and reports the walk incomplete, while the files are still there.
-struct TruncatedWalk(RamStorage);
-
-impl Storage for TruncatedWalk {
-    fn read(&mut self, fid: u16, buf: &mut [u8]) -> Option<usize> {
-        self.0.read(fid, buf)
-    }
-    fn write(&mut self, fid: u16, data: &[u8]) -> rsk_sdk::error::Result<()> {
-        self.0.write(fid, data)
-    }
-    fn remove(&mut self, fid: u16) -> rsk_sdk::error::Result<()> {
-        self.0.remove(fid)
-    }
-    fn size(&mut self, fid: u16) -> Option<usize> {
-        self.0.size(fid)
-    }
-    fn for_each_key(&mut self, _f: &mut dyn FnMut(u16)) -> bool {
-        false
-    }
-}
-
 /// An un-yielded fid is not an absent fid: a truncated walk must fail the reset
-/// rather than report a factory state it only failed to look at.
+/// rather than report a factory state it only failed to look at. The medium is
+/// `rsk_fs::storage::faults::TruncatedWalk` — this test's own local copy for a
+/// release, and the reason PIV was the only applet whose guard anything could
+/// falsify.
 #[test]
 fn reset_fails_when_the_enumeration_is_truncated() {
     let dev = Device {
         serial_hash: &HASH,
         serial_id: &SERIAL,
         otp_key: None,
+        latched: false,
     };
-    let mut fs = Fs::new(TruncatedWalk(RamStorage::new()));
-    fs.scan();
+    let mut fs = Fs::new(rsk_fs::storage::faults::TruncatedWalk::new());
     let obj = data_object_fid(0x01).unwrap();
     fs.put(obj, &[0x41]).unwrap();
+    fs.scan();
     assert_eq!(
         reset_files(&dev, &mut fs, &mut TestRng(3)),
         Err(Sw::MEMORY_FAILURE)
@@ -5350,8 +5770,7 @@ fn management_gates() {
     assert_eq!(sw, Sw::SECURITY_STATUS_NOT_SATISFIED);
     let (sw, _) = run(&mut app, &mut fs, INS_MOVE_KEY, 0x82, 0x9A, &[]);
     assert_eq!(sw, Sw::SECURITY_STATUS_NOT_SATISFIED);
-    // X25519 generates a key and returns its 32-byte public point (no
-    // self-signed cert — it can't sign).
+    // X25519 generates a key and returns its 32-byte public point.
     auth_mgm(&mut app, &mut fs);
     let (sw, resp) = run(
         &mut app,
@@ -5431,6 +5850,7 @@ fn torn_import_leaves_no_attestable_origin() {
         serial_hash: &HASH,
         serial_id: &SERIAL,
         otp_key: None,
+        latched: false,
     };
     let budget = Rc::new(Cell::new(usize::MAX));
     let mut fs = Fs::new(TornMeta {
@@ -5493,13 +5913,147 @@ fn torn_import_leaves_no_attestable_origin() {
     );
 }
 
+/// Past the fuse latch a key slot only the pre-OTP arm opens was planted: the boot
+/// pass leaves it where it is instead of moving it onto the fused root.
+#[test]
+fn past_the_latch_no_pre_otp_key_slot_moves() {
+    let rng = RefCell::new(TestRng(7));
+    let pres = RefCell::new(AlwaysConfirm);
+    let mut app = PivApplet::new(SERIAL, HASH, None, &rng, &pres);
+    let mut fs = new_fs();
+    select(&mut app, &mut fs);
+    auth_mgm(&mut app, &mut fs);
+    verify_pin(&mut app, &mut fs);
+    let (sw, _) = run(
+        &mut app,
+        &mut fs,
+        INS_ASYM_KEYGEN,
+        0,
+        0x9A,
+        &gen_template(ALGO_ECCP256),
+    );
+    assert_eq!(sw, Sw::OK);
+    let fid = crate::files::key_fid(0x9A);
+    let mut before = [0u8; 128];
+    let n = fs.read(fid.get(), &mut before).unwrap();
+
+    let latched = Device {
+        serial_hash: &HASH,
+        serial_id: &SERIAL,
+        otp_key: Some(&[0x44; 32]),
+        latched: true,
+    };
+    assert!(!migrate_kbase(&latched, &mut fs, &mut TestRng(9)));
+    let mut after = [0u8; 128];
+    assert_eq!(fs.read(fid.get(), &mut after), Some(n));
+    assert_eq!(after, before, "a planted key slot moved past the latch");
+}
+
+/// Past the latch the pass still counts a slot the medium did not read, as every
+/// other pass does, so READ 1E/07 keeps saying what a boot could not check.
+#[test]
+fn past_the_latch_an_unread_slot_is_still_reported() {
+    let (backend, medium) = ProbeStuck::new();
+    let rng = RefCell::new(TestRng(7));
+    let pres = RefCell::new(AlwaysConfirm);
+    let mut fs = Fs::new(backend);
+    fs.scan();
+    let mut app = PivApplet::new(SERIAL, HASH, None, &rng, &pres);
+    select(&mut app, &mut fs);
+    auth_mgm(&mut app, &mut fs);
+    let template = gen_template(ALGO_ECCP256);
+    let (sw, _) = run(&mut app, &mut fs, INS_ASYM_KEYGEN, 0, 0x9A, &template);
+    assert_eq!(sw, Sw::OK);
+    let latched = Device {
+        serial_hash: &HASH,
+        serial_id: &SERIAL,
+        otp_key: Some(&[0x44; 32]),
+        latched: true,
+    };
+    medium.stick(Some(crate::files::key_fid(0x9A).get()));
+    assert!(
+        migrate_kbase(&latched, &mut fs, &mut TestRng(9)),
+        "a slot the medium did not read counted as checked past the latch"
+    );
+}
+
+/// Past the latch a fused key that did not read leaves no arm to open or seal
+/// under: SELECT and every command refuse, and a VERIFY spends no retry, since the
+/// fuse refused it and not the PIN.
+#[test]
+fn past_the_latch_an_unread_key_refuses_and_spends_nothing() {
+    fn otp_source(out: &mut [u8; 32]) -> bool {
+        *out = [0x44; 32];
+        true
+    }
+    fn unread(_: &mut [u8; 32]) -> bool {
+        false
+    }
+    let rng = RefCell::new(TestRng(7));
+    let pres = RefCell::new(AlwaysConfirm);
+    let mut fs = new_fs();
+    let mut app = PivApplet::new(SERIAL, HASH, Some(FusedKey::open(otp_source)), &rng, &pres);
+    select(&mut app, &mut fs);
+    let retries =
+        |app: &mut PivApplet, fs: &mut Fs<RamStorage>| run(app, fs, INS_VERIFY, 0, 0x80, &[]).0;
+    let before = retries(&mut app, &mut fs);
+
+    let mut shut = PivApplet::new(SERIAL, HASH, Some(FusedKey::latched(unread)), &rng, &pres);
+    let mut out = [0u8; 256];
+    let sw = Applet::select(&mut shut, false, &mut fs, &mut ResBuf::new(&mut out));
+    assert_eq!(sw, Sw::FUSED_KEY_UNREAD);
+    let verify = run(&mut shut, &mut fs, INS_VERIFY, 0, 0x80, &DEFAULT_PIN).0;
+    assert_eq!(verify, Sw::FUSED_KEY_UNREAD);
+    let template = gen_template(ALGO_ECCP256);
+    let keygen = run(&mut shut, &mut fs, INS_ASYM_KEYGEN, 0, 0x9A, &template).0;
+    assert_eq!(keygen, Sw::FUSED_KEY_UNREAD);
+    assert_eq!(
+        retries(&mut app, &mut fs),
+        before,
+        "a retry spent past the latch"
+    );
+    assert_eq!(
+        fs.read(crate::files::key_fid(0x9A).get(), &mut [0u8; 128]),
+        None
+    );
+}
+
+/// A PIN verified before the fused key stopped reading stays droppable: a logout
+/// needs no key, so it clears the status past the latch rather than refuse.
+#[test]
+fn past_the_latch_a_logout_needs_no_key() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static READS: AtomicBool = AtomicBool::new(true);
+    fn flaky(out: &mut [u8; 32]) -> bool {
+        *out = [0x44; 32];
+        READS.load(Ordering::SeqCst)
+    }
+    let rng = RefCell::new(TestRng(7));
+    let pres = RefCell::new(AlwaysConfirm);
+    let mut fs = new_fs();
+    let mut app = PivApplet::new(SERIAL, HASH, Some(FusedKey::latched(flaky)), &rng, &pres);
+    select(&mut app, &mut fs);
+    verify_pin(&mut app, &mut fs);
+    READS.store(false, Ordering::SeqCst);
+    assert_eq!(
+        run(&mut app, &mut fs, INS_VERIFY, 0xFF, 0x80, &[]).0,
+        Sw::OK
+    );
+    assert_ne!(
+        run(&mut app, &mut fs, INS_VERIFY, 0, 0x80, &[]).0,
+        Sw::OK,
+        "the PIN status outlived its logout"
+    );
+}
+
 #[test]
 fn kbase_migration_reseals_slots_and_pin_falls_back() {
     const OTP: [u8; 32] = [0x44; 32];
     // The applet holds a way to READ the fuses, not the key, so its test source has
     // to be a plain `fn` — a closure over `OTP` could not coerce to one.
-    fn otp_source() -> Option<[u8; 32]> {
-        Some(OTP)
+    fn otp_source(out: &mut [u8; 32]) -> bool {
+        *out = OTP;
+        true
     }
     // Provision under a pre-OTP device: defaults + a generated 9A key.
     let rng = RefCell::new(TestRng(7));
@@ -5525,6 +6079,7 @@ fn kbase_migration_reseals_slots_and_pin_falls_back() {
         serial_hash: &HASH,
         serial_id: &SERIAL,
         otp_key: Some(&OTP),
+        latched: false,
     };
     migrate_kbase(&dev_new, &mut fs, &mut TestRng(9));
     migrate_kbase(&dev_new, &mut fs, &mut TestRng(11));
@@ -5533,10 +6088,22 @@ fn kbase_migration_reseals_slots_and_pin_falls_back() {
     // authenticates, the default PIN verifies via the fallback (and once
     // more directly against the re-stored verifier), and slot 9A signs with
     // the SAME key it had before the migration.
-    let mut app2 = PivApplet::new(SERIAL, HASH, Some(otp_source as FusedKey), &rng, &pres);
+    // The at-rest lap has already run on this device: the fallback verify
+    // below re-keys the PIN verifier, superseding a chip-serial-sealed copy,
+    // so it must re-arm the lap (request_rescrub) — audit run-35's rule.
+    fs.put(rsk_fs::EF_HARDENED, &[1]).unwrap();
+    assert!(
+        fs.has_data(rsk_fs::EF_HARDENED),
+        "fixture: the lap has latched"
+    );
+    let mut app2 = PivApplet::new(SERIAL, HASH, Some(FusedKey::open(otp_source)), &rng, &pres);
     select(&mut app2, &mut fs);
     auth_mgm(&mut app2, &mut fs);
     verify_pin(&mut app2, &mut fs);
+    assert!(
+        !fs.has_data(rsk_fs::EF_HARDENED),
+        "the fallback verify re-keyed the verifier and must re-arm the at-rest lap"
+    );
     verify_pin(&mut app2, &mut fs);
     let digest: [u8; 32] = sha2::Sha256::digest(b"kbase migration").into();
     let mut msg = vec![0x7C, 0x24, 0x82, 0x00, 0x81, 0x20];
@@ -5556,13 +6123,573 @@ fn kbase_migration_reseals_slots_and_pin_falls_back() {
     let psig = p256::ecdsa::Signature::from_der(&der).unwrap();
     vk.verify_prehash(&digest, &psig).unwrap();
 
-    // A pre-OTP applet no longer accepts the migrated PIN verifier.
+    // The public-root applet cannot open migrated F9, so SELECT refuses it.
+    // The dispatcher retains selection after refusal, so a subsequent VERIFY
+    // still reaches the verifier and must refuse the migrated PIN.
     let mut app3 = PivApplet::new(SERIAL, HASH, None, &rng, &pres);
-    select(&mut app3, &mut fs);
+    let mut output = [0u8; 256];
+    assert_eq!(
+        Applet::select(&mut app3, false, &mut fs, &mut ResBuf::new(&mut output)),
+        Sw::MEMORY_FAILURE
+    );
     let (sw, _) = run(&mut app3, &mut fs, INS_VERIFY, 0, 0x80, &DEFAULT_PIN);
     assert_eq!(sw, Sw::new(0x63, 0xC2));
 }
+/// RESET RETRY COUNTER re-keys `EF_PIN` under the OTP arm while verifying only the
+/// PUK. The PIN is blocked on this path by construction, so `check_ref`'s migrating
+/// fallback has never run on it — and once the PUK itself has migrated on an earlier
+/// use, nothing on the call re-arms the lap.
+#[test]
+fn unblock_with_the_puk_re_arms_the_at_rest_lap() {
+    const OTP: [u8; 32] = [0x55; 32];
+    fn otp_source(out: &mut [u8; 32]) -> bool {
+        *out = OTP;
+        true
+    }
+    const NEW_PIN: [u8; PIN_WIRE_LEN] = [0x39, 0x39, 0x39, 0x39, 0x39, 0x39, PIN_PAD, PIN_PAD];
+    let dev_pre = Device {
+        serial_hash: &HASH,
+        serial_id: &SERIAL,
+        otp_key: None,
+        latched: false,
+    };
+    let dev_otp = Device {
+        serial_hash: &HASH,
+        serial_id: &SERIAL,
+        otp_key: Some(&OTP),
+        latched: false,
+    };
 
+    // Provision pre-OTP: both references are rooted in the public chip serial.
+    let rng = RefCell::new(TestRng(3));
+    let pres = RefCell::new(AlwaysConfirm);
+    let mut app = PivApplet::new(SERIAL, HASH, None, &rng, &pres);
+    let (mut fs, medium) = new_cut_fs();
+    select(&mut app, &mut fs);
+    let mut rec = [0u8; PIN_REC_LEN];
+    assert_eq!(fs.read(EF_PIN, &mut rec), Some(PIN_REC_LEN));
+    assert_eq!(
+        &rec[2..],
+        &dev_pre.pin_derive_verifier(&DEFAULT_PIN).expose()[..],
+        "fixture: EF_PIN starts rooted in the public chip serial"
+    );
+
+    // The OTP build. The PUK migrates on its own first use and re-arms the lap;
+    // a boot then runs the lap and re-latches the marker.
+    assert!(!migrate_kbase(&dev_otp, &mut fs, &mut TestRng(9)));
+    let mut app2 = PivApplet::new(SERIAL, HASH, Some(FusedKey::open(otp_source)), &rng, &pres);
+    select(&mut app2, &mut fs);
+    fs.put(rsk_fs::EF_HARDENED, &[1]).unwrap();
+    assert!(
+        fs.has_data(rsk_fs::EF_HARDENED),
+        "fixture: the lap has latched"
+    );
+    let mut body = DEFAULT_PUK.to_vec();
+    body.extend_from_slice(&DEFAULT_PUK);
+    medium.clear_ops();
+    let (sw, _) = run(&mut app2, &mut fs, INS_CHANGE_PIN, 0, REF_PUK, &body);
+    assert_eq!(sw, Sw::OK);
+    assert!(
+        !fs.has_data(rsk_fs::EF_HARDENED),
+        "fixture: the PUK's own migrating verify re-arms the lap"
+    );
+    medium.assert_re_armed_before(EF_PUK, |_| false, "check_ref's kbase fallback");
+    fs.put(rsk_fs::EF_HARDENED, &[1]).unwrap();
+    assert!(
+        fs.has_data(rsk_fs::EF_HARDENED),
+        "fixture: the lap has latched"
+    );
+
+    // Block the PIN. A wrong PIN never reaches the fallback, so EF_PIN is still
+    // chip-serial-rooted when the unblock replaces it.
+    for _ in 0..DEFAULT_RETRIES {
+        run(&mut app2, &mut fs, INS_VERIFY, 0, REF_PIN, &NEW_PIN);
+    }
+    let (sw, _) = run(&mut app2, &mut fs, INS_VERIFY, 0, REF_PIN, &DEFAULT_PIN);
+    assert_eq!(sw, Sw::PIN_BLOCKED, "fixture: the PIN is blocked");
+    assert_eq!(fs.read(EF_PIN, &mut rec), Some(PIN_REC_LEN));
+    assert_eq!(
+        &rec[2..],
+        &dev_pre.pin_derive_verifier(&DEFAULT_PIN).expose()[..],
+        "fixture: a blocked PIN never migrated"
+    );
+
+    let mut body = DEFAULT_PUK.to_vec();
+    body.extend_from_slice(&NEW_PIN);
+    medium.clear_ops();
+    let (sw, _) = run(&mut app2, &mut fs, INS_RESET_RETRY, 0, REF_PIN, &body);
+    assert_eq!(sw, Sw::OK);
+    medium.assert_re_armed_before(EF_PIN, |_| false, "unblock_pin_with_puk");
+    assert_eq!(fs.read(EF_PIN, &mut rec), Some(PIN_REC_LEN));
+    assert_eq!(
+        &rec[2..],
+        &dev_otp.pin_derive_verifier(&NEW_PIN).expose()[..],
+        "the unblock re-keyed EF_PIN under the OTP arm"
+    );
+    assert!(
+        !fs.has_data(rsk_fs::EF_HARDENED),
+        "the unblock superseded a chip-serial-rooted verifier and must re-arm the at-rest lap"
+    );
+}
+
+/// SET RETRIES rewrites BOTH references to their factory defaults, gated on the PIN
+/// and the management key and never on the PUK. So `EF_PUK` can still be
+/// chip-serial-rooted when its record is superseded, with nothing on the call
+/// re-arming the lap.
+#[test]
+fn set_retries_re_arms_the_at_rest_lap() {
+    const OTP: [u8; 32] = [0x66; 32];
+    fn otp_source(out: &mut [u8; 32]) -> bool {
+        *out = OTP;
+        true
+    }
+    let dev_pre = Device {
+        serial_hash: &HASH,
+        serial_id: &SERIAL,
+        otp_key: None,
+        latched: false,
+    };
+    let dev_otp = Device {
+        serial_hash: &HASH,
+        serial_id: &SERIAL,
+        otp_key: Some(&OTP),
+        latched: false,
+    };
+
+    let rng = RefCell::new(TestRng(5));
+    let pres = RefCell::new(AlwaysConfirm);
+    let mut app = PivApplet::new(SERIAL, HASH, None, &rng, &pres);
+    let (mut fs, medium) = new_cut_fs();
+    select(&mut app, &mut fs);
+    migrate_kbase(&dev_otp, &mut fs, &mut TestRng(13));
+
+    // The PIN migrates on its own verify and re-arms; a boot re-latches the marker.
+    // The PUK is untouched by that path, so it is still chip-serial-rooted.
+    let mut app2 = PivApplet::new(SERIAL, HASH, Some(FusedKey::open(otp_source)), &rng, &pres);
+    select(&mut app2, &mut fs);
+    auth_mgm(&mut app2, &mut fs);
+    verify_pin(&mut app2, &mut fs);
+    fs.put(rsk_fs::EF_HARDENED, &[1]).unwrap();
+    assert!(
+        fs.has_data(rsk_fs::EF_HARDENED),
+        "fixture: the lap has latched"
+    );
+    let mut rec = [0u8; PIN_REC_LEN];
+    assert_eq!(fs.read(EF_PUK, &mut rec), Some(PIN_REC_LEN));
+    assert_eq!(
+        &rec[2..],
+        &dev_pre.pin_derive_verifier(&DEFAULT_PUK).expose()[..],
+        "fixture: EF_PUK is still rooted in the public chip serial"
+    );
+
+    medium.clear_ops();
+    let (sw, _) = run(&mut app2, &mut fs, INS_SET_RETRIES, 5, 5, &[]);
+    assert_eq!(sw, Sw::OK);
+    medium.assert_re_armed_before(EF_PUK, |_| false, "SET RETRIES");
+    assert_eq!(fs.read(EF_PUK, &mut rec), Some(PIN_REC_LEN));
+    assert_eq!(
+        &rec[2..],
+        &dev_otp.pin_derive_verifier(&DEFAULT_PUK).expose()[..],
+        "SET RETRIES re-keyed EF_PUK under the OTP arm"
+    );
+    assert!(
+        !fs.has_data(rsk_fs::EF_HARDENED),
+        "SET RETRIES superseded a chip-serial-rooted verifier and must re-arm the at-rest lap"
+    );
+}
+
+/// The other half of [`set_retries_re_arms_the_at_rest_lap`], and the one nothing
+/// exercised: what a medium that REFUSES the re-arm leaves behind. The `EF_RETRIES`
+/// write ahead of that gate is four plaintext counter bytes, so what stands after a
+/// refusal is a retriable command — new totals, both references in force — and never
+/// a chip-serial-rooted verifier superseded under a marker nothing clears.
+#[test]
+fn a_set_retries_whose_re_arm_the_medium_refuses_resets_neither_reference() {
+    const OTP: [u8; 32] = [0x66; 32];
+    fn otp_source(out: &mut [u8; 32]) -> bool {
+        *out = OTP;
+        true
+    }
+    let dev_pre = Device {
+        serial_hash: &HASH,
+        serial_id: &SERIAL,
+        otp_key: None,
+        latched: false,
+    };
+    let rng = RefCell::new(TestRng(5));
+    let pres = RefCell::new(AlwaysConfirm);
+    let (stuck, medium) = rsk_fs::storage::faults::RemoveStuck::new();
+    let mut fs = Fs::new(stuck);
+    fs.scan();
+
+    // The happy path's fixture: the PIN migrates on its own verify, the PUK is
+    // untouched by that path, and a boot latches the marker over it.
+    let mut app = PivApplet::new(SERIAL, HASH, None, &rng, &pres);
+    select(&mut app, &mut fs);
+    migrate_kbase(
+        &Device {
+            otp_key: Some(&OTP),
+            ..dev_pre
+        },
+        &mut fs,
+        &mut TestRng(13),
+    );
+    let mut app2 = PivApplet::new(SERIAL, HASH, Some(FusedKey::open(otp_source)), &rng, &pres);
+    select(&mut app2, &mut fs);
+    auth_mgm(&mut app2, &mut fs);
+    verify_pin(&mut app2, &mut fs);
+    fs.put(rsk_fs::EF_HARDENED, &[1]).unwrap();
+    let mut before = [0u8; PIN_REC_LEN];
+    assert_eq!(fs.read(EF_PUK, &mut before), Some(PIN_REC_LEN));
+    assert_eq!(
+        &before[2..],
+        &dev_pre.pin_derive_verifier(&DEFAULT_PUK).expose()[..],
+        "fixture: EF_PUK is still rooted in the public chip serial"
+    );
+
+    medium.refuse(Some(rsk_fs::EF_HARDENED));
+    let (sw, _) = run(&mut app2, &mut fs, INS_SET_RETRIES, 5, 5, &[]);
+    let mut after = [0u8; PIN_REC_LEN];
+    assert_eq!(fs.read(EF_PUK, &mut after), Some(PIN_REC_LEN));
+    assert_eq!(
+        after, before,
+        "the re-arm never landed, so the chip-serial-rooted PUK must stay in force \
+         instead of being superseded under a marker nothing will clear"
+    );
+    assert_eq!(sw, Sw::MEMORY_FAILURE, "and the host must be told so");
+    assert!(
+        medium.live(rsk_fs::EF_HARDENED),
+        "fixture: the refusal really left the marker on the medium"
+    );
+    // What DID land ahead of the gate: the counter record, and nothing keyed. The
+    // command is retriable rather than half-applied over a remnant.
+    let mut r = [0u8; 4];
+    assert_eq!(fs.read(EF_RETRIES, &mut r), Some(4));
+    assert_eq!(r, [5, 5, 5, 5]);
+
+    // The control, same medium, fault cleared: the same call DOES reset both
+    // references, so the assertion above is about the gate and not about a path
+    // that never fires.
+    medium.refuse(None);
+    assert_eq!(
+        run(&mut app2, &mut fs, INS_SET_RETRIES, 5, 5, &[]).0,
+        Sw::OK
+    );
+    assert_eq!(fs.read(EF_PUK, &mut after), Some(PIN_REC_LEN));
+    assert_ne!(after, before, "the control re-keyed EF_PUK");
+    assert!(!medium.live(rsk_fs::EF_HARDENED));
+}
+
+/// The reset path's own re-arm, which no applet wipe in the tree had: measured at
+/// five wipe-sweep delete sites across four applets, none re-armed. A tombstone
+/// appends like a re-seal, and EF_PIN / EF_PUK migrate only on their own verify —
+/// so a RESET can leave a chip-serial-rooted verifier dumpable under a marker the
+/// lap gates on. Best-effort, and that is the whole difference from the gated
+/// sites: refusing here would leave the key material live rather than in force.
+#[test]
+fn a_reset_re_arms_the_at_rest_lap_before_the_first_tombstone() {
+    const OTP: [u8; 32] = [0x66; 32];
+    let dev = Device {
+        serial_hash: &HASH,
+        serial_id: &SERIAL,
+        otp_key: Some(&OTP),
+        latched: false,
+    };
+    let rng = RefCell::new(TestRng(5));
+    let pres = RefCell::new(AlwaysConfirm);
+
+    let (mut fs, medium) = new_cut_fs();
+    let mut app = PivApplet::new(SERIAL, HASH, None, &rng, &pres);
+    select(&mut app, &mut fs);
+    fs.put(rsk_fs::EF_HARDENED, &[1]).unwrap();
+    assert!(
+        fs.has_data(rsk_fs::EF_HARDENED),
+        "fixture: an earlier boot latched the marker"
+    );
+
+    medium.clear_ops();
+    assert_eq!(
+        crate::files::reset_files(&dev, &mut fs, &mut TestRng(9)),
+        Ok(())
+    );
+    medium.assert_re_armed_before(EF_PUK, |_| false, "PIV RESET");
+    assert!(
+        !fs.has_data(rsk_fs::EF_HARDENED),
+        "the reset tombstoned a possibly chip-serial-rooted verifier, so the lap \
+         must run again"
+    );
+
+    // The best-effort half, and the direction that separates a wipe from every
+    // gated site: a medium refusing only `remove(EF_HARDENED)` must still WIPE.
+    let (stuck, medium) = rsk_fs::storage::faults::RemoveStuck::new();
+    let mut fs = Fs::new(stuck);
+    fs.scan();
+    let mut app = PivApplet::new(SERIAL, HASH, None, &rng, &pres);
+    select(&mut app, &mut fs);
+    let slot = crate::files::key_fid(SLOT_AUTHENTICATION);
+    seal::seal_put(&dev, &mut fs, &mut TestRng(3), slot, &[0x5A; 33]).unwrap();
+    fs.put(rsk_fs::EF_HARDENED, &[1]).unwrap();
+    medium.refuse(Some(rsk_fs::EF_HARDENED));
+    let swept = crate::files::reset_files(&dev, &mut fs, &mut TestRng(9));
+    assert!(
+        !medium.live(slot.get()),
+        "the refused re-arm stopped the wipe, which leaves the key material LIVE — \
+         the one direction a reset must never fail in"
+    );
+    assert_eq!(swept, Ok(()));
+    assert!(
+        medium.live(rsk_fs::EF_HARDENED),
+        "fixture: the refusal really left the marker on the medium"
+    );
+}
+
+/// The head re-arm is BEST-EFFORT, so its refusal leaves the marker latched over
+/// every tombstone the sweep then appends — the residual the gated sites do not
+/// carry. A single-shot refusal is the only kind the pass recovers from, and the
+/// retry after the sweep is what recovers it; a persistent one is still a residual.
+#[test]
+fn a_reset_retries_the_re_arm_after_the_sweep() {
+    const OTP: [u8; 32] = [0x66; 32];
+    let dev = Device {
+        serial_hash: &HASH,
+        serial_id: &SERIAL,
+        otp_key: Some(&OTP),
+        latched: false,
+    };
+    let rng = RefCell::new(TestRng(5));
+    let pres = RefCell::new(AlwaysConfirm);
+    let (stuck, medium) = rsk_fs::storage::faults::RemoveStuck::new();
+    let mut fs = Fs::new(stuck);
+    fs.scan();
+    let mut app = PivApplet::new(SERIAL, HASH, None, &rng, &pres);
+    select(&mut app, &mut fs);
+    let slot = crate::files::key_fid(SLOT_AUTHENTICATION);
+    seal::seal_put(&dev, &mut fs, &mut TestRng(3), slot, &[0x5A; 33]).unwrap();
+    fs.put(rsk_fs::EF_HARDENED, &[1]).unwrap();
+    assert!(
+        medium.live(rsk_fs::EF_HARDENED),
+        "fixture: an earlier boot latched the marker"
+    );
+    // Only the HEAD re-arm is refused; the medium serves every mutation after it.
+    medium.refuse_once(rsk_fs::EF_HARDENED);
+
+    let swept = crate::files::reset_files(&dev, &mut fs, &mut TestRng(9));
+    assert!(
+        !medium.live(rsk_fs::EF_HARDENED),
+        "the head re-arm was refused and nothing retried it, so the marker stands \
+         over the verifier this reset just tombstoned and no later boot ever laps"
+    );
+    assert_eq!(swept, Ok(()));
+    assert!(!medium.live(slot.get()), "the wipe still ran");
+
+    // The control on the same medium, with the refusal made PERSISTENT instead:
+    // the marker survives, so the assertion above is about the retry landing and
+    // not about a marker the fixture never latched.
+    seal::seal_put(&dev, &mut fs, &mut TestRng(3), slot, &[0x5A; 33]).unwrap();
+    fs.put(rsk_fs::EF_HARDENED, &[1]).unwrap();
+    medium.refuse(Some(rsk_fs::EF_HARDENED));
+    let swept = crate::files::reset_files(&dev, &mut fs, &mut TestRng(9));
+    assert_eq!(swept, Ok(()));
+    assert!(
+        medium.live(rsk_fs::EF_HARDENED),
+        "fixture: a persistent refusal really does leave the marker standing"
+    );
+}
+
+/// Both faults of the residual in one medium, because neither alone reaches it: a
+/// SINGLE-SHOT refusal of `refuse_once`'s removal — the only kind a retry recovers
+/// — and a walk that truncates for good once `truncate_after` has been tombstoned.
+/// `RemoveStuck` and `TruncatedWalk` carry one each and cannot be composed.
+struct RefusedThenTruncated {
+    inner: RamStorage,
+    refuse_once: Option<u16>,
+    truncate_after: Option<u16>,
+    truncated: bool,
+}
+
+impl Storage for RefusedThenTruncated {
+    fn read(&mut self, fid: u16, buf: &mut [u8]) -> Option<usize> {
+        self.inner.read(fid, buf)
+    }
+    fn write(&mut self, fid: u16, data: &[u8]) -> rsk_sdk::error::Result<()> {
+        self.inner.write(fid, data)
+    }
+    fn remove(&mut self, fid: u16) -> rsk_sdk::error::Result<()> {
+        if self.refuse_once == Some(fid) {
+            self.refuse_once = None;
+            return Err(rsk_sdk::error::Error::MemoryFatal);
+        }
+        self.inner.remove(fid)?;
+        self.truncated |= self.truncate_after == Some(fid);
+        Ok(())
+    }
+    fn size(&mut self, fid: u16) -> Option<usize> {
+        self.inner.size(fid)
+    }
+    fn for_each_key(&mut self, f: &mut dyn FnMut(u16)) -> bool {
+        if self.truncated {
+            return false;
+        }
+        self.inner.for_each_key(f)
+    }
+}
+
+/// What one arm of [`a_reset_that_faults_mid_sweep_still_re_arms_the_lap`] left
+/// behind: the host's answer, and what the MEDIUM kept — never `Fs::has_data`,
+/// since a refused removal is exactly where the present cache and the medium part.
+/// `EF_PIN` is read off the walk's own trigger rather than the medium, because
+/// `reset_files` runs `scan_files` whatever the wipe answered and re-seeds a
+/// published default over it.
+struct Residue {
+    answered: Result<(), Sw>,
+    marker: bool,
+    slot: bool,
+    verifier_tombstoned: bool,
+}
+
+fn reset_under(refuse_once: Option<u16>, truncate_after: Option<u16>) -> Residue {
+    const OTP: [u8; 32] = [0x66; 32];
+    let dev = Device {
+        serial_hash: &HASH,
+        serial_id: &SERIAL,
+        otp_key: Some(&OTP),
+        latched: false,
+    };
+    let mut fs = Fs::new(RefusedThenTruncated {
+        inner: RamStorage::new(),
+        refuse_once,
+        truncate_after,
+        truncated: false,
+    });
+    fs.scan();
+    scan_files(&dev, &mut fs, &mut TestRng(3)).unwrap();
+    let slot = key_fid(SLOT_AUTHENTICATION);
+    seal::seal_put(&dev, &mut fs, &mut TestRng(3), slot, &[0x5A; 33]).unwrap();
+    fs.put(rsk_fs::EF_HARDENED, &[1]).unwrap();
+    // Neither fault fires during setup — it writes and never removes these — so
+    // the arms differ only in what the RESET meets.
+    assert!(
+        fs.has_data(rsk_fs::EF_HARDENED) && fs.has_data(EF_PIN),
+        "fixture"
+    );
+    let answered = crate::files::reset_files(&dev, &mut fs, &mut TestRng(9));
+    let mut medium = fs.into_storage();
+    Residue {
+        answered,
+        marker: medium.inner.exists(rsk_fs::EF_HARDENED),
+        slot: medium.inner.exists(slot.get()),
+        verifier_tombstoned: medium.truncated,
+    }
+}
+
+/// The refusal the retry exists for, met by the wipe fault the retry stands below:
+/// the sweeps carry `?`, so an early return skips the retry, and the conjunction is
+/// exactly the case it was written for. Both controls run in this case rather than
+/// their own, so the claim is about the CONJUNCTION and not about either fault.
+#[test]
+fn a_reset_that_faults_mid_sweep_still_re_arms_the_lap() {
+    let subject = reset_under(Some(rsk_fs::EF_HARDENED), Some(EF_PIN));
+    assert!(
+        !subject.marker,
+        "the head re-arm was refused and the sweep then faulted, so the only retry \
+         left is one the fault returns past — the marker stands over a possibly \
+         chip-serial-rooted verifier this reset tombstoned and no boot ever laps"
+    );
+    assert!(
+        subject.verifier_tombstoned && !subject.slot,
+        "fixture: the verifier really was tombstoned under that marker, over key \
+         material the wipe had already taken"
+    );
+    assert_eq!(
+        subject.answered,
+        Err(Sw::MEMORY_FAILURE),
+        "the faulted sweep is still reported, so the re-arm changed no answer"
+    );
+
+    // CONTROL A: the head refusal alone. The sweeps complete, so the retry is
+    // reached — the refusal is not by itself what leaves the marker.
+    let head_only = reset_under(Some(rsk_fs::EF_HARDENED), None);
+    assert!(!head_only.marker, "control: a refusal the retry recovers");
+    assert_eq!(head_only.answered, Ok(()));
+
+    // CONTROL B: the sweep fault alone. The head re-arm lands, so the fault has no
+    // latched marker to leave behind.
+    let sweep_only = reset_under(None, Some(EF_PIN));
+    assert!(
+        !sweep_only.marker,
+        "control: the head re-arm already landed"
+    );
+    assert_eq!(sweep_only.answered, Err(Sw::MEMORY_FAILURE));
+}
+
+#[test]
+fn the_boot_pass_re_arms_the_lap_before_it_supersedes_a_pre_otp_key_slot() {
+    // Standing before `run_at_rest_lap` in `firmware/src/main.rs` is not the same as
+    // standing before every lap. A boot whose `seal_put` here was refused latched the
+    // marker all the same, and the boot that finally re-seals the slot supersedes a
+    // chip-serial-rooted copy under a marker the lap gates on and nothing clears.
+    const OTP: [u8; 32] = [0x9C; 32];
+    let dev_pre = Device {
+        serial_hash: &HASH,
+        serial_id: &SERIAL,
+        otp_key: None,
+        latched: false,
+    };
+    let dev_otp = Device {
+        otp_key: Some(&OTP),
+        ..dev_pre
+    };
+    let fid = crate::files::key_fid(SLOT_AUTHENTICATION);
+    let plain = [0x5Au8; 33];
+    let mut rng = TestRng(21);
+    let mut out = Secret::<[u8; 64]>::zeroed();
+
+    // The ORDER, on the one medium that can tell the two orderings apart.
+    let (mut fs, medium) = new_cut_fs();
+    seal::seal_put(&dev_pre, &mut fs, &mut rng, fid, &plain).unwrap();
+    fs.put(rsk_fs::EF_HARDENED, &[1]).unwrap();
+    assert!(
+        fs.has_data(rsk_fs::EF_HARDENED),
+        "fixture: an earlier boot latched the marker"
+    );
+    medium.clear_ops();
+    migrate_kbase(&dev_otp, &mut fs, &mut rng);
+    medium.assert_re_armed_before(fid.get(), |_| false, "PIV migrate_kbase");
+    assert!(
+        !fs.has_data(rsk_fs::EF_HARDENED),
+        "the re-seal superseded a chip-serial-rooted copy, so the lap must run again"
+    );
+    assert_eq!(seal::seal_read(&dev_otp, &mut fs, fid, &mut out), Ok(33));
+
+    // The GATE. A medium refusing only `remove(EF_HARDENED)` reaches that same end
+    // state with no reset in it, so the re-seal must not go ahead at all.
+    let (stuck, medium) = rsk_fs::storage::faults::RemoveStuck::new();
+    let mut fs = Fs::new(stuck);
+    fs.scan();
+    seal::seal_put(&dev_pre, &mut fs, &mut rng, fid, &plain).unwrap();
+    fs.put(rsk_fs::EF_HARDENED, &[1]).unwrap();
+    medium.refuse(Some(rsk_fs::EF_HARDENED));
+    migrate_kbase(&dev_otp, &mut fs, &mut rng);
+    assert_eq!(
+        seal::seal_read(&dev_pre, &mut fs, fid, &mut out),
+        Ok(33),
+        "the re-arm never landed, so the pre-OTP copy must stay UNSUPERSEDED rather \
+         than be displaced under a marker nothing will clear. The cost is stated \
+         at the site: `seal_read` under the CURRENT arm answers `6581` until a \
+         later boot migrates it"
+    );
+    assert!(
+        medium.live(rsk_fs::EF_HARDENED),
+        "fixture: the refusal really left the marker on the medium"
+    );
+
+    // The control, same medium, fault cleared: the migration DOES happen, so the
+    // assertion above is about the gate and not about a pass that never fires.
+    medium.refuse(None);
+    migrate_kbase(&dev_otp, &mut fs, &mut rng);
+    assert_eq!(seal::seal_read(&dev_otp, &mut fs, fid, &mut out), Ok(33));
+    assert!(!medium.live(rsk_fs::EF_HARDENED));
+}
 /// Targeted property fuzz for the Pivman ADMIN-DATA (`5FFF00`) parse and the
 /// PIN-protected PRINTED (`5FC109`) assembly. A management-key-authenticated
 /// host can PUT *arbitrary* bytes into the ADMIN-DATA object; `mgm_is_protected`
@@ -5690,6 +6817,7 @@ fn pivman_printed_codec_property_fuzz() {
         serial_hash: &HASH,
         serial_id: &SERIAL,
         otp_key: None,
+        latched: false,
     };
 
     for body in inputs {
@@ -5739,11 +6867,9 @@ fn pivman_printed_codec_property_fuzz() {
                 &out[..6],
                 &[0x53, 0x24, PROTECTED_TAG, 0x22, PROTECTED_MGM_TAG, 0x20]
             );
-            let mut sealed = [0u8; 32];
-            let klen = seal::seal_read(&dev, &mut fs, key_fid(SLOT_CARDMGM), &mut sealed)
-                .expect("sealed mgmt key present");
-            assert_eq!(klen, 32);
-            assert_eq!(&out[6..38], &sealed[..]);
+            let sealed = files::mgm_read(&dev, &mut fs).expect("sealed mgmt key present");
+            assert_eq!(sealed.key().len(), 32);
+            assert_eq!(&out[6..38], sealed.key());
         } else {
             assert_eq!(sw_pin, Sw::FILE_NOT_FOUND);
         }
@@ -5777,7 +6903,8 @@ fn key_cert_sign_is_asserted_only_on_a_ca() {
     );
     assert_eq!(sw, Sw::OK);
 
-    // The attestation leaf (cA=FALSE) and the F9 self-signed CA it chains to.
+    // The F9 CA, in its 70/71/FE object, and the attestation leaf it signs, which
+    // names no key usage at all (the next test holds that).
     let (sw, leaf) = run(&mut app, &mut fs, INS_ATTESTATION, 0x9A, 0, &[]);
     assert_eq!(sw, Sw::OK);
     let (sw, f9) = run(
@@ -5789,7 +6916,13 @@ fn key_cert_sign_is_asserted_only_on_a_ca() {
         &[0x5C, 0x03, 0x5F, 0xFF, 0x01],
     );
     assert_eq!(sw, Sw::OK);
-    let f9der = find_tag(find_tag(&f9, 0x53).unwrap(), 0x70).expect("F9 cert object");
+    let body = find_tag(&f9, 0x53).unwrap();
+    assert_eq!(
+        find_tag(body, 0x71),
+        Some(&[0x00][..]),
+        "CertInfo: uncompressed"
+    );
+    let f9der = find_tag(body, 0x70).expect("F9 cert object");
 
     for (label, der) in [("attestation leaf", &leaf[..]), ("F9 self-cert", f9der)] {
         let (_, c) = x509_parser::parse_x509_certificate(der).unwrap();
@@ -5800,15 +6933,45 @@ fn key_cert_sign_is_asserted_only_on_a_ca() {
             .find_map(|e| match e.parsed_extension() {
                 ParsedExtension::KeyUsage(k) => Some(k),
                 _ => None,
-            })
-            .expect("keyUsage extension");
-        assert!(ku.digital_signature(), "{label}: no digitalSignature");
+            });
+        let key_cert_sign = ku.is_some_and(|k| k.key_cert_sign());
         assert_eq!(
-            ku.key_cert_sign(),
-            is_ca,
-            "{label}: keyCertSign={} but cA={is_ca} — RFC 5280 §4.2.1.3",
-            ku.key_cert_sign()
+            key_cert_sign, is_ca,
+            "{label}: keyCertSign={key_cert_sign} but cA={is_ca} — RFC 5280 §4.2.1.3"
         );
+        if is_ca {
+            assert!(
+                ku.is_some_and(|k| k.digital_signature()),
+                "{label}: no digitalSignature"
+            );
+        }
+    }
+}
+
+/// An attestation statement carries no keyUsage, as a YubiKey's OpenPGP statement
+/// carries none: it says where a key came from, not what it is for. Ours put
+/// `digitalSignature` on a 9D key-management key unless it was X25519.
+#[test]
+fn an_attestation_statement_names_no_key_usage() {
+    let rng = RefCell::new(TestRng(7));
+    let pres = RefCell::new(AlwaysConfirm);
+    let mut app = PivApplet::new(SERIAL, HASH, None, &rng, &pres);
+    let mut fs = new_fs();
+    select(&mut app, &mut fs);
+    auth_mgm(&mut app, &mut fs);
+    verify_pin(&mut app, &mut fs);
+    for (slot, algo) in [
+        (0x9A, ALGO_ECCP256),
+        (0x9D, ALGO_ECCP256),
+        (0x9D, ALGO_X25519),
+    ] {
+        let template = gen_template(algo);
+        let (sw, _) = run(&mut app, &mut fs, INS_ASYM_KEYGEN, 0, slot, &template);
+        assert_eq!(sw, Sw::OK);
+        let (sw, leaf) = run(&mut app, &mut fs, INS_ATTESTATION, slot, 0, &[]);
+        assert_eq!(sw, Sw::OK);
+        let (_, c) = x509_parser::parse_x509_certificate(&leaf).unwrap();
+        assert!(c.key_usage().unwrap().is_none(), "{slot:02X}/{algo:02X}");
     }
 }
 
@@ -6358,6 +7521,7 @@ fn a_torn_reset_never_leaves_a_key_behind_the_default_pin() {
         serial_hash: &HASH,
         serial_id: &SERIAL,
         otp_key: None,
+        latched: false,
     };
     let rng = RefCell::new(TestRng(7));
     let pres = RefCell::new(AlwaysConfirm);
@@ -6427,6 +7591,7 @@ fn a_torn_reset_never_leaves_a_key_behind_the_default_mgm() {
         serial_hash: &HASH,
         serial_id: &SERIAL,
         otp_key: None,
+        latched: false,
     };
     let rng = RefCell::new(TestRng(11));
     let pres = RefCell::new(AlwaysConfirm);
@@ -6498,6 +7663,7 @@ fn scan_files_repairs_the_mgm_metadata_when_only_it_is_missing() {
         serial_hash: &HASH,
         serial_id: &SERIAL,
         otp_key: None,
+        latched: false,
     };
     let mut fs = Fs::new(RamStorage::new());
     fs.scan();
@@ -6610,6 +7776,7 @@ fn scan_files_rewrites_a_stale_mgm_head_when_the_key_is_re_minted() {
         serial_hash: &HASH,
         serial_id: &SERIAL,
         otp_key: None,
+        latched: false,
     };
     let mgm = files::key_fid(SLOT_CARDMGM);
     let mut fs = Fs::new(RamStorage::new());
@@ -6650,6 +7817,7 @@ fn the_mgm_metadata_repair_reads_the_surviving_keys_algorithm() {
         serial_hash: &HASH,
         serial_id: &SERIAL,
         otp_key: None,
+        latched: false,
     };
     let mgm_fid = files::key_fid(SLOT_CARDMGM);
     for (key, want) in [
@@ -6893,6 +8061,7 @@ fn only_a_failed_verify_revokes_the_standing_one() {
         serial_hash: &HASH,
         serial_id: &SERIAL,
         otp_key: None,
+        latched: false,
     };
     select(&mut app, &mut fs);
     auth_mgm(&mut app, &mut fs);
@@ -6915,9 +8084,9 @@ fn only_a_failed_verify_revokes_the_standing_one() {
         "the control: it signs"
     );
 
-    let wrong = pad_pin(b"999999").unwrap();
-    let wrong_puk = pad_pin(b"99999999").unwrap();
-    let new = pad_pin(b"654321").unwrap();
+    let wrong = *pad_pin(b"999999").unwrap().expose();
+    let wrong_puk = *pad_pin(b"99999999").unwrap().expose();
+    let new = *pad_pin(b"654321").unwrap().expose();
 
     // The panel's gate (`rsk-display`'s `gate_piv_ref`) is this call: the old-secret
     // check of a CHANGE, never a VERIFY. It cannot go red — E45's fix has to add a
@@ -7080,18 +8249,26 @@ fn the_management_slots_default_flag_answers_for_the_slots_touch_policy() {
         "the factory key behind a raised touch gate is not the factory configuration"
     );
 
-    // e. planted touch bytes. `NEVER` is the rule, not "anything but ALWAYS": a
-    // head carrying a value no writer emits is not the factory configuration
-    // either, and `!= ALWAYS` would call it one.
+    // e. planted touch bytes, on the key-only record an older build wrote, whose
+    // head is the only word on its policy. `NEVER` is the rule, not "anything but
+    // ALWAYS": a head carrying a value no writer emits is not the factory
+    // configuration either, and `!= ALWAYS` would call it one.
     // The last row is the card the rule is scoped for — `0x0875`'s
     // `PINPOLICY_ALWAYS` in `meta[1]`, still on the factory key. It must keep
     // reporting `01`, or an upgrade silently retires a true warning.
+    let dev = Device {
+        serial_hash: &HASH,
+        serial_id: &SERIAL,
+        otp_key: None,
+        latched: false,
+    };
     let flag_for = |planted: [u8; 3]| -> u8 {
         let mut app = PivApplet::new(SERIAL, HASH, None, &rng, &pres);
         let mut fs = new_fs();
         select(&mut app, &mut fs);
-        fs.meta_add(files::key_fid(SLOT_CARDMGM).get(), &planted)
-            .unwrap();
+        let fid = files::key_fid(SLOT_CARDMGM);
+        seal::seal_put(&dev, &mut fs, &mut TestRng(3), fid, &DEFAULT_MGM).unwrap();
+        fs.meta_add(fid.get(), &planted).unwrap();
         find_tag(
             &run(&mut app, &mut fs, INS_GET_METADATA, 0, SLOT_CARDMGM, &[]).1,
             0x05,
@@ -7186,13 +8363,13 @@ fn a_one_byte_body_is_the_same_refusal_on_every_command() {
     select(&mut app, &mut fs);
 
     // (INS, P1, P2) — every instruction `process` dispatches, gated and ungated
-    // alike, plus its `_ => 6D00` fall-through. `A4` is here at `P2 = 01`, the
-    // in-applet re-SELECT: the dispatcher intercepts `P2 = 00`/`04` before the
-    // applet, and the reference draws the same line — `00 A4 04 00 01 A0` is
+    // alike, plus its `_ => 6D00` fall-through. `A4` is here at `P2 = 01`, a SELECT
+    // form that reaches the applet: the dispatcher intercepts `P2 = 00`/`04` before
+    // it, and the reference draws the same line — `00 A4 04 00 01 A0` is
     // `9000` there while `00 A4 04 01 01 A0` is `6A80`. The rule is applet-local
     // on both cards and must not be lifted to the dispatcher (`rsk-oath` takes a
     // legitimate `Lc = 1`).
-    let cmds: [(u8, u8, u8); 18] = [
+    let cmds: [(u8, u8, u8); 19] = [
         (INS_VERIFY, 0x00, 0x80),
         (INS_CHANGE_PIN, 0x00, 0x80),
         (INS_RESET_RETRY, 0x00, 0x80),
@@ -7210,6 +8387,7 @@ fn a_one_byte_body_is_the_same_refusal_on_every_command() {
         (INS_SET_MGMKEY, 0xFF, 0xFF),
         (INS_IMPORT_ASYM, 0x06, 0x9A),
         (INS_SELECT, 0x04, 0x01),
+        (rsk_sdk::apdu::INS_GET_RESPONSE, 0x00, 0x00),
         (0xEE, 0x00, 0x00),
     ];
     for authed in [false, true] {
@@ -7329,7 +8507,7 @@ fn a_one_byte_body_is_the_same_refusal_on_every_command() {
     auth_mgm(&mut app, &mut fs);
     assert_eq!(
         run(&mut app, &mut fs, INS_MOVE_KEY, 0x9A, 0x9C, &long).0,
-        Sw::FILE_NOT_FOUND,
+        Sw::REFERENCE_NOT_FOUND,
         "MOVE KEY authorised: the empty source slot, not the body"
     );
     assert_eq!(
@@ -7353,7 +8531,7 @@ fn a_one_byte_body_is_the_same_refusal_on_every_command() {
     }
     assert_eq!(
         run(&mut app, &mut fs, INS_MOVE_KEY, 0x01, 0x9C, &[]).0,
-        Sw::INCORRECT_P1P2,
+        Sw::WRONG_DATA,
         "MOVE KEY authorised: a destination naming no slot"
     );
 }
@@ -7390,9 +8568,9 @@ fn rsa_ga_body(cryptogram: &[u8]) -> Vec<u8> {
 /// table cannot name such a key at all — Windows' own PIV minidriver could not,
 /// and answered SCARD_E_INVALID_PARAMETER (issue #79). A YubiKey 5.7.4 insists on
 /// the exact byte and is unusable there for the same reason; this is the
-/// deliberate divergence. The pairing is exercised at RSA-1024 rather than 4096
-/// because the rule is about the family, and a 4096 keygen would put a minute
-/// into every run of this suite.
+/// deliberate divergence. The pairing is exercised at [`ALGO_RSA_FIXTURE`] and
+/// [`ALGO_RSA_OTHER`] rather than at 4096 because the rule is about the family,
+/// and a 4096 keygen would put a minute into every run of this suite.
 #[test]
 fn an_rsa_key_answers_to_another_rsa_algorithm_id() {
     let rng = RefCell::new(TestRng(11));
@@ -7403,7 +8581,7 @@ fn an_rsa_key_answers_to_another_rsa_algorithm_id() {
     auth_mgm(&mut app, &mut fs);
     verify_pin(&mut app, &mut fs);
     for (slot, algo) in [
-        (SLOT_AUTHENTICATION, ALGO_RSA1024),
+        (SLOT_AUTHENTICATION, ALGO_RSA_FIXTURE),
         // 9C is PIN-policy ALWAYS, so whether it still signs is how the
         // freshness is read back below.
         (SLOT_SIGNATURE, ALGO_ECCP256),
@@ -7428,9 +8606,9 @@ fn an_rsa_key_answers_to_another_rsa_algorithm_id() {
         &mut app,
         &mut fs,
         INS_AUTHENTICATE,
-        ALGO_RSA1024,
+        ALGO_RSA_FIXTURE,
         SLOT_AUTHENTICATION,
-        &rsa_ga_body(&[0x42u8; 128]),
+        &rsa_ga_body(&[0x42u8; RSA_FIXTURE_BYTES]),
     );
     assert_eq!(sw, Sw::OK, "the slot's own algorithm id still works");
 
@@ -7440,9 +8618,9 @@ fn an_rsa_key_answers_to_another_rsa_algorithm_id() {
         &mut app,
         &mut fs,
         INS_AUTHENTICATE,
-        ALGO_RSA2048,
+        ALGO_RSA_OTHER,
         SLOT_AUTHENTICATION,
-        &rsa_ga_body(&[0x42u8; 128]),
+        &rsa_ga_body(&[0x42u8; RSA_FIXTURE_BYTES]),
     );
     assert_eq!(
         sw,
@@ -7458,9 +8636,9 @@ fn an_rsa_key_answers_to_another_rsa_algorithm_id() {
         &mut app,
         &mut fs,
         INS_AUTHENTICATE,
-        ALGO_RSA2048,
+        ALGO_RSA_OTHER,
         SLOT_AUTHENTICATION,
-        &rsa_ga_body(&[0x42u8; 256]),
+        &rsa_ga_body(&[0x42u8; RSA_OTHER_BYTES]),
     );
     assert_eq!(
         sw,
@@ -7494,7 +8672,7 @@ fn the_rsa_relaxation_does_not_cross_a_family_or_a_curve() {
     auth_mgm(&mut app, &mut fs);
     verify_pin(&mut app, &mut fs);
     for (slot, algo) in [
-        (SLOT_AUTHENTICATION, ALGO_RSA1024),
+        (SLOT_AUTHENTICATION, ALGO_RSA_FIXTURE),
         (SLOT_SIGNATURE, ALGO_ECCP256),
         (SLOT_KEYMGM, ALGO_ECCP384),
     ] {
@@ -7539,7 +8717,7 @@ fn the_rsa_relaxation_does_not_cross_a_family_or_a_curve() {
             INS_AUTHENTICATE,
             ALGO_ECCP256,
             SLOT_AUTHENTICATION,
-            &rsa_ga_body(&[0x42u8; 128])
+            &rsa_ga_body(&[0x42u8; RSA_FIXTURE_BYTES])
         )
         .0,
         Sw::WRONG_DATA,
@@ -7570,3 +8748,2555 @@ fn the_rsa_relaxation_does_not_cross_a_family_or_a_curve() {
         "a refused algorithm must not spend the freshness"
     );
 }
+
+/// `MAX_EC_POINT` is 97 — a P-384 point — and `PrivKey::public_point` writes with
+/// `copy_from_slice`, so a wider curve is a panic, not an error. Nothing tied the
+/// two hand-written curve rosters to that number; this does, from both ends.
+#[test]
+fn every_curve_piv_accepts_fits_its_point_buffer() {
+    let mut rng = TestRng(0x5EA1_C0DE);
+    let mut seen = 0;
+
+    // Both rosters over their whole input domain, so widening either one without
+    // raising `MAX_EC_POINT` fails here rather than on a device.
+    type Roster = (&'static str, fn(u8) -> Option<Curve>);
+    let rosters: [Roster; 2] = [
+        ("curve_from_id", crate::seal::curve_from_id),
+        ("curve_for_algo", crate::keygen::curve_for_algo),
+    ];
+
+    for (roster, decode) in rosters {
+        for byte in 0..=u8::MAX {
+            let Some(curve) = decode(byte) else { continue };
+            seen += 1;
+            let key = PrivKey::generate(curve, &mut crate::EcRng(&mut rng))
+                .unwrap_or_else(|| panic!("{roster}({byte:#04x}) -> {curve:?}: no key"));
+
+            // Measured in a buffer that cannot overflow, so the failure is this
+            // assertion and not a slice panic three frames down.
+            let mut wide = [0u8; rsk_ec::MAX_EC_POINT];
+            let n = key
+                .public_point(&mut wide)
+                .unwrap_or_else(|_| panic!("{roster}({byte:#04x}) -> {curve:?}: no point"));
+            assert!(
+                n <= MAX_EC_POINT,
+                "{roster}({byte:#04x}) accepts {curve:?}, whose point is {n} bytes, \
+                 but PIV sizes its buffers MAX_EC_POINT = {MAX_EC_POINT}: raise it \
+                 or drop the curve"
+            );
+
+            // …and then the real one, because the assertion above is about a
+            // length while the ten call sites are about this array.
+            let mut real = [0u8; MAX_EC_POINT];
+            assert_eq!(key.public_point(&mut real).unwrap(), n);
+            assert_eq!(&real[..n], &wide[..n]);
+        }
+    }
+
+    // A roster this loop failed to read would pass every assertion above.
+    assert_eq!(seen, 8, "expected 4 curves from each roster, walked {seen}");
+}
+
+/// A medium whose EF_META reads fail while the budget lasts, and whose `remove`
+/// can be made to fail for one fid — the two ways `Fs::delete` reports trouble.
+/// EF_META alone, because the observation must not be what fails: a blanket read
+/// fault would take the source key's own read with it and answer `FILE_NOT_FOUND`,
+/// which is a pass for the wrong reason.
+struct MetaFaults {
+    inner: RamStorage,
+    budget: std::rc::Rc<std::cell::Cell<usize>>,
+    unremovable: std::rc::Rc<std::cell::Cell<u16>>,
+    err: bool,
+}
+
+impl MetaFaults {
+    fn faulting(&mut self, fid: u16) -> bool {
+        if fid == rsk_fs::EF_META && self.budget.get() > 0 {
+            self.budget.set(self.budget.get().saturating_sub(1));
+            self.err = true;
+            return true;
+        }
+        self.err = false;
+        false
+    }
+}
+
+impl Storage for MetaFaults {
+    fn read(&mut self, fid: u16, buf: &mut [u8]) -> Option<usize> {
+        if self.faulting(fid) {
+            return None;
+        }
+        self.inner.read(fid, buf)
+    }
+    fn write(&mut self, fid: u16, data: &[u8]) -> Result<(), rsk_sdk::error::Error> {
+        self.inner.write(fid, data)
+    }
+    fn remove(&mut self, fid: u16) -> Result<(), rsk_sdk::error::Error> {
+        if fid == self.unremovable.get() {
+            return Err(rsk_sdk::error::Error::MemoryFatal);
+        }
+        self.inner.remove(fid)
+    }
+    fn size(&mut self, fid: u16) -> Option<usize> {
+        if self.faulting(fid) {
+            return None;
+        }
+        self.inner.size(fid)
+    }
+    fn for_each_key(&mut self, f: &mut dyn FnMut(u16)) -> bool {
+        self.inner.for_each_key(f)
+    }
+    fn last_error(&self) -> bool {
+        self.err
+    }
+}
+
+/// MOVE with `to = 0xFF` is the slot DELETE, and it is one of the two paths in the
+/// tree that delete a fid carrying an EF_META head — the heads are minted by this
+/// crate alone, and the other path is RESET's sweep, below.
+/// `Fs::delete` removes the value whatever the head does, so a
+/// faulted drop leaves a record over a key that is gone and GET METADATA would
+/// answer for a slot that cannot sign; a failed `remove` leaves the other
+/// direction, a live key with no head, which is the state `files.rs`'s mint-arm
+/// repair exists for.
+///
+/// The budget counts EF_META reads, and this path takes more than the two the
+/// head is about — the pubkey delete tries one, for a fid that carries no head at
+/// all. So the "nothing lands" case arms the medium for the whole
+/// command rather than counting: a flash that cannot be read is not a budget.
+fn move_delete_under_faults(meta_faults: usize, break_remove: bool) -> (Sw, bool, bool) {
+    let rng = RefCell::new(TestRng(7));
+    let pres = RefCell::new(AlwaysConfirm);
+    let mut app = PivApplet::new(SERIAL, HASH, None, &rng, &pres);
+    let faults = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let unremovable = std::rc::Rc::new(std::cell::Cell::new(0u16));
+    let mut fs = Fs::new(MetaFaults {
+        inner: RamStorage::new(),
+        budget: faults.clone(),
+        unremovable: unremovable.clone(),
+        err: false,
+    });
+    fs.scan();
+    select(&mut app, &mut fs);
+    auth_mgm(&mut app, &mut fs);
+    verify_pin(&mut app, &mut fs);
+    assert_eq!(
+        run(
+            &mut app,
+            &mut fs,
+            INS_ASYM_KEYGEN,
+            0,
+            SLOT_AUTHENTICATION,
+            &gen_template(ALGO_ECCP256)
+        )
+        .0,
+        Sw::OK
+    );
+    let mut head = [0u8; 8];
+    assert!(
+        fs.meta_find(key_fid(SLOT_AUTHENTICATION).get(), &mut head)
+            .is_some(),
+        "the slot must carry a head, or this case tests nothing"
+    );
+
+    faults.set(meta_faults);
+    if break_remove {
+        unremovable.set(key_fid(SLOT_AUTHENTICATION).get());
+    }
+    let (sw, _) = run(
+        &mut app,
+        &mut fs,
+        INS_MOVE_KEY,
+        0xFF,
+        SLOT_AUTHENTICATION,
+        &[],
+    );
+    faults.set(0);
+    unremovable.set(0);
+
+    let orphan = fs
+        .meta_find(key_fid(SLOT_AUTHENTICATION).get(), &mut head)
+        .is_some();
+    let key_alive = fs.has_key(key_fid(SLOT_AUTHENTICATION));
+    (sw, orphan, key_alive)
+}
+
+#[test]
+fn a_slot_delete_answers_for_what_it_could_not_drop() {
+    assert_eq!(
+        move_delete_under_faults(0, false),
+        (Sw::OK, false, false),
+        "the clean control: the key and its head both go"
+    );
+    assert_eq!(
+        move_delete_under_faults(1, false),
+        (Sw::OK, false, false),
+        "one faulted read is not a failed delete — the retry drops the head"
+    );
+    assert_eq!(
+        move_delete_under_faults(usize::MAX, false),
+        (Sw::MEMORY_FAILURE, true, false),
+        "no read landed, so the record stands over a key that is gone"
+    );
+    assert_eq!(
+        move_delete_under_faults(0, true),
+        (Sw::MEMORY_FAILURE, false, true),
+        "the other direction: the head went and the key did not, so the move is \
+         not done and the answer must not say it is"
+    );
+}
+
+/// MOVE is not the only path that deletes a fid carrying a head, and the delete-
+/// caller audit found the other one hiding what MOVE reports: RESET sweeps through
+/// `Fs::force_delete`, which used to swallow `meta_delete`'s error. The medium here
+/// refuses EF_META's own `remove`, and 0x9A is left holding the ONLY head — so the
+/// drop that cannot land is deterministically its, and `scan_files`' later reads
+/// and writes still work, which keeps the re-provisioning half out of the verdict.
+///
+/// Returns the reset's answer, whether 0x9A's head outlived its key, and the
+/// certificate objects still live — the second half is what a sweep that STOPPED on
+/// the faulted drop fails: folding the two answers into one made this reset abort at
+/// 0x9A's own fid, so the rest of the range stayed on the card while the status word
+/// read the same on both sides.
+fn reset_with_ef_meta_stuck(stuck: bool) -> (Result<(), Sw>, bool, Vec<&'static str>) {
+    let rng = RefCell::new(TestRng(7));
+    let pres = RefCell::new(AlwaysConfirm);
+    let mut app = PivApplet::new(SERIAL, HASH, None, &rng, &pres);
+    let unremovable = std::rc::Rc::new(std::cell::Cell::new(0u16));
+    let mut fs = Fs::new(MetaFaults {
+        inner: RamStorage::new(),
+        budget: std::rc::Rc::new(std::cell::Cell::new(0usize)),
+        unremovable: unremovable.clone(),
+        err: false,
+    });
+    fs.scan();
+    select(&mut app, &mut fs);
+    auth_mgm(&mut app, &mut fs);
+    verify_pin(&mut app, &mut fs);
+    assert_eq!(
+        run(
+            &mut app,
+            &mut fs,
+            INS_ASYM_KEYGEN,
+            0,
+            SLOT_AUTHENTICATION,
+            &gen_template(ALGO_ECCP256)
+        )
+        .0,
+        Sw::OK
+    );
+    // After the management key has been used for the last time: 0x9B's head is the
+    // other one EF_META carries, and it would empty the blob after 0x9A's rather
+    // than before it. `scan_files` re-mints it unconditionally either way.
+    fs.meta_delete(key_fid(SLOT_CARDMGM).get()).unwrap();
+    // Certificate objects: plain 0xD2xx values, so they carry no head of their own
+    // (0x9A keeps the only one) and `scan_files` does not put them back.
+    let certs: [(&'static str, u16); 4] = [
+        (
+            "cert_9a",
+            files::cert_fid_for_slot(SLOT_AUTHENTICATION).unwrap(),
+        ),
+        ("cert_9c", files::cert_fid_for_slot(SLOT_SIGNATURE).unwrap()),
+        ("cert_9d", files::cert_fid_for_slot(SLOT_KEYMGM).unwrap()),
+        ("pivman", files::EF_PIVMAN_DATA),
+    ];
+    for (_, fid) in certs {
+        fs.put(fid, &[0xCE; 40]).unwrap();
+    }
+
+    if stuck {
+        unremovable.set(rsk_fs::EF_META);
+    }
+    let dev = Device {
+        serial_hash: &HASH,
+        serial_id: &SERIAL,
+        otp_key: None,
+        latched: false,
+    };
+    let answered = files::reset_files(&dev, &mut fs, &mut *rng.borrow_mut());
+    unremovable.set(0);
+
+    let mut head = [0u8; 8];
+    let orphan = fs
+        .meta_find(key_fid(SLOT_AUTHENTICATION).get(), &mut head)
+        .is_some()
+        && !fs.has_key(key_fid(SLOT_AUTHENTICATION));
+    let survivors = certs
+        .iter()
+        .filter(|&&(_, fid)| fs.has_data(fid))
+        .map(|&(name, _)| name)
+        .collect();
+    (answered, orphan, survivors)
+}
+
+#[test]
+fn a_reset_answers_for_the_heads_it_could_not_drop() {
+    assert_eq!(
+        reset_with_ef_meta_stuck(false),
+        (Ok(()), false, vec![]),
+        "the clean control: the wipe takes 0x9A's key, its head and the objects"
+    );
+    assert_eq!(
+        reset_with_ef_meta_stuck(true),
+        (Err(Sw::MEMORY_FAILURE), true, vec![]),
+        "the head stands over a key that is gone — legal, and the answer must say so \
+         — but the sweep still owes the WHOLE range, and a surviving object is a \
+         record RESET reported erased"
+    );
+}
+
+/// GET METADATA's `is_key` arm gates existence on `meta_find` alone. That was
+/// justified by "delete clears the meta record unconditionally", which
+/// SEC-STORE-006 withdraws: a faulted EF_META drop leaves the head standing over
+/// a key that is gone, both producers REPORT that state rather than prevent it,
+/// and it persists on the card. So what the arm answers over an orphan is a
+/// measured fact, not an impossible one.
+///
+/// `keep_cache` restores the slot's cached public point, which the same fault can
+/// leave behind (its own `remove` is a separate write); without it the arm falls
+/// through to deriving the point from a key that is not there. The RSA size is a
+/// FIXTURE here — the case is about the orphan, not the modulus — so it takes
+/// `ALGO_RSA_FIXTURE` rather than asserting an error `fips-profile` cannot make.
+fn metadata_over_an_orphan_head(keep_cache: bool) -> Sw {
+    metadata_over_an_orphan_head_algo(keep_cache, ALGO_ECCP256)
+}
+fn metadata_over_an_orphan_head_algo(keep_cache: bool, algo: u8) -> Sw {
+    let rng = RefCell::new(TestRng(7));
+    let pres = RefCell::new(AlwaysConfirm);
+    let mut app = PivApplet::new(SERIAL, HASH, None, &rng, &pres);
+    let faults = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let mut fs = Fs::new(MetaFaults {
+        inner: RamStorage::new(),
+        budget: faults.clone(),
+        unremovable: std::rc::Rc::new(std::cell::Cell::new(0u16)),
+        err: false,
+    });
+    fs.scan();
+    select(&mut app, &mut fs);
+    auth_mgm(&mut app, &mut fs);
+    verify_pin(&mut app, &mut fs);
+    assert_eq!(
+        run(
+            &mut app,
+            &mut fs,
+            INS_ASYM_KEYGEN,
+            0,
+            SLOT_AUTHENTICATION,
+            &gen_template(algo)
+        )
+        .0,
+        Sw::OK
+    );
+    let mut point = [0u8; 256];
+    let cached = fs
+        .read(files::pubkey_fid(SLOT_AUTHENTICATION), &mut point)
+        .unwrap_or(0);
+
+    faults.set(usize::MAX);
+    let (sw, _) = run(
+        &mut app,
+        &mut fs,
+        INS_MOVE_KEY,
+        0xFF,
+        SLOT_AUTHENTICATION,
+        &[],
+    );
+    faults.set(0);
+    assert_eq!(sw, Sw::MEMORY_FAILURE);
+    let mut head = [0u8; 8];
+    assert!(
+        fs.meta_find(key_fid(SLOT_AUTHENTICATION).get(), &mut head)
+            .is_some()
+            && !fs.has_key(key_fid(SLOT_AUTHENTICATION)),
+        "the fixture must leave a head over a key that is gone"
+    );
+    if keep_cache {
+        fs.put(files::pubkey_fid(SLOT_AUTHENTICATION), &point[..cached])
+            .unwrap();
+    }
+    run(
+        &mut app,
+        &mut fs,
+        INS_GET_METADATA,
+        0,
+        SLOT_AUTHENTICATION,
+        &[],
+    )
+    .0
+}
+
+/// The arm's comment used to justify dropping its `has_key` probe with "delete
+/// clears the meta record unconditionally". It does not, and this is what the
+/// slot answers instead — so the justification is held to a measurement rather
+/// than to a guarantee the store withdrew.
+#[test]
+fn metadata_answers_over_an_orphaned_head() {
+    assert_eq!(
+        (
+            metadata_over_an_orphan_head(true),
+            metadata_over_an_orphan_head(false),
+        ),
+        (Sw::OK, Sw::OK),
+        "an EC head carries the point itself, so the slot reads as populated \
+         whether or not its cache file survived — it just cannot sign"
+    );
+    assert_eq!(
+        metadata_over_an_orphan_head_algo(false, ALGO_RSA_FIXTURE),
+        Sw::EXEC_ERROR,
+        "RSA loads the modulus from the key, so the same orphan fails there"
+    );
+}
+
+/// One faulted flash probe at an unauthenticated `SELECT` must not re-seed the
+/// factory PIN, PUK and management key.
+///
+/// [`scan_files`] provisions on `!has_data`, and `Storage::read`/`size` answer the
+/// same `None` for "no such record" and for "that read failed" — so one faulted
+/// `EF_PIN` probe, read as an absence, replaced the owner's verifier byte for byte
+/// with `DEFAULT_PIN` and `VERIFY 123456` opened the applet. Driven over the wire
+/// because `select` is where the probe happens and `VERIFY` is where the takeover
+/// shows: the record comparison alone would pass on a fix that merely skipped the
+/// write and left the gate answering for a file it never read.
+#[test]
+fn a_faulted_probe_at_select_does_not_reseed_the_factory_pin() {
+    const OWNER_PIN: [u8; 8] = *b"00112233";
+    let (backend, medium) = ProbeStuck::new();
+    let rng = RefCell::new(TestRng(7));
+    let pres = RefCell::new(AlwaysConfirm);
+    let mut fs = Fs::new(backend);
+    fs.scan();
+    // A provisioned card whose owner moved the PIN off the factory value.
+    let mut app = PivApplet::new(SERIAL, HASH, None, &rng, &pres);
+    select(&mut app, &mut fs);
+    let mut msg = DEFAULT_PIN.to_vec();
+    msg.extend_from_slice(&OWNER_PIN);
+    assert_eq!(
+        run(&mut app, &mut fs, INS_CHANGE_PIN, 0, 0x80, &msg).0,
+        Sw::OK
+    );
+    let owner = medium
+        .value(EF_PIN)
+        .expect("the owner's verifier is on the medium");
+
+    // A power cycle — a fresh applet clears `files_ensured`, so the next SELECT is
+    // the one that probes — with EF_PIN's reads faulting from here on.
+    let mut fs = Fs::new(fs.into_storage());
+    fs.scan();
+    medium.stick(Some(EF_PIN));
+    let mut app = PivApplet::new(SERIAL, HASH, None, &rng, &pres);
+    let mut out = [0u8; 256];
+    let sw = Applet::select(&mut app, false, &mut fs, &mut ResBuf::new(&mut out));
+    assert_eq!(
+        medium.value(EF_PIN).as_deref(),
+        Some(&owner[..]),
+        "a faulted EF_PIN probe re-seeded the owner's verifier with DEFAULT_PIN"
+    );
+    assert_eq!(
+        sw,
+        Sw::MEMORY_FAILURE,
+        "a SELECT that could not read the files it provisions must say so"
+    );
+
+    // The medium recovers; nothing about the card may have moved.
+    medium.stick(None);
+    let mut app = PivApplet::new(SERIAL, HASH, None, &rng, &pres);
+    select(&mut app, &mut fs);
+    assert_eq!(
+        run(&mut app, &mut fs, INS_VERIFY, 0, 0x80, &DEFAULT_PIN).0,
+        Sw::new(0x63, 0xC2),
+        "the factory PIN must not open a card whose owner changed it"
+    );
+    assert_eq!(
+        run(&mut app, &mut fs, INS_VERIFY, 0, 0x80, &OWNER_PIN).0,
+        Sw::OK,
+        "and the owner's PIN must still open it"
+    );
+}
+
+/// `protect_mgm_key` rebuilds the 0x9B meta head, and the one property of the slot
+/// it is not asked to change is the touch gate `SET MGM KEY P2 = 0xFE` raised.
+/// It reads that byte with `meta_find`, which answers the same `None` for a head
+/// that was never written and for an EF_META read the flash could not serve — and
+/// an absent head resolves to TOUCHPOLICY_NEVER, so a faulted probe retired the
+/// owner's touch gate and the rebuild made that permanent.
+#[test]
+fn a_faulted_meta_probe_does_not_retire_the_management_touch_gate() {
+    let (backend, medium) = ProbeStuck::new();
+    let rng = RefCell::new(TestRng(7));
+    let pres = RefCell::new(AlwaysConfirm);
+    let mut fs = Fs::new(backend);
+    fs.scan();
+    let mut app = PivApplet::new(SERIAL, HASH, None, &rng, &pres);
+    select(&mut app, &mut fs);
+    auth_mgm(&mut app, &mut fs);
+    // Re-key 0x9B with P2 = 0xFE — the one way to raise the touch gate.
+    let mut body = vec![ALGO_AES192, SLOT_CARDMGM, 24];
+    body.extend_from_slice(&DEFAULT_MGM);
+    assert_eq!(
+        run(&mut app, &mut fs, INS_SET_MGMKEY, 0xFF, 0xFE, &body).0,
+        Sw::OK
+    );
+    let mut head = [0u8; 8];
+    assert_eq!(
+        fs.meta_find(key_fid(SLOT_CARDMGM).get(), &mut head)
+            .map(|n| head[..n.min(head.len())][2]),
+        Some(TOUCHPOLICY_ALWAYS),
+        "the gate the owner raised"
+    );
+
+    let dev = Device {
+        serial_hash: &HASH,
+        serial_id: &SERIAL,
+        otp_key: None,
+        latched: false,
+    };
+    // ONE faulted EF_META read, not a stuck one: `meta_add` further down refuses a
+    // persistently unreadable blob on its own, which would mask this guard entirely.
+    medium.stick_once(rsk_fs::EF_META);
+    assert_eq!(
+        protect_mgm_key(&dev, &mut fs, &mut TestRng(3)),
+        Sw::MEMORY_FAILURE,
+        "a rebuild that could not read the head it carries forward must refuse"
+    );
+    let mut head = [0u8; 8];
+    assert_eq!(
+        fs.meta_find(key_fid(SLOT_CARDMGM).get(), &mut head)
+            .map(|n| head[..n.min(head.len())][2]),
+        Some(TOUCHPOLICY_ALWAYS),
+        "a faulted EF_META probe retired the management key's touch gate"
+    );
+}
+
+/// A provisioned card on a fault medium, management key and PIN open, with an
+/// EC P-256 key in 9A — the state `MOVE KEY` starts from.
+fn moved_card() -> (
+    PivApplet<'static>,
+    Fs<ProbeStuck>,
+    rsk_fs::storage::faults::ProbeMedium,
+    &'static RefCell<TestRng>,
+    &'static RefCell<AlwaysConfirm>,
+) {
+    let rng: &'static _ = Box::leak(Box::new(RefCell::new(TestRng(7))));
+    let pres: &'static _ = Box::leak(Box::new(RefCell::new(AlwaysConfirm)));
+    let (backend, medium) = ProbeStuck::new();
+    let mut fs = Fs::new(backend);
+    fs.scan();
+    let mut app = PivApplet::new(SERIAL, HASH, None, rng, pres);
+    select(&mut app, &mut fs);
+    auth_mgm(&mut app, &mut fs);
+    verify_pin(&mut app, &mut fs);
+    assert_eq!(
+        run(
+            &mut app,
+            &mut fs,
+            INS_ASYM_KEYGEN,
+            0,
+            SLOT_AUTHENTICATION,
+            &gen_template(ALGO_ECCP256),
+        )
+        .0,
+        Sw::OK
+    );
+    (app, fs, medium, rng, pres)
+}
+
+/// A destination whose key the medium could not probe is not a free slot: a move
+/// onto it would write over whatever key is there, so it refuses instead. 82 holds
+/// a key as well, or the present index answers "absent" without asking the medium.
+#[test]
+fn a_faulted_destination_probe_does_not_move_onto_it() {
+    let (mut app, mut fs, medium, _rng, _pres) = moved_card();
+    let template = gen_template(ALGO_ECCP256);
+    assert_eq!(
+        run(&mut app, &mut fs, INS_ASYM_KEYGEN, 0, 0x82, &template).0,
+        Sw::OK
+    );
+    let (from, to) = (key_fid(SLOT_AUTHENTICATION).get(), key_fid(0x82).get());
+    let (src, dst) = (medium.value(from), medium.value(to));
+    assert!(
+        src.is_some() && dst.is_some(),
+        "control: both keys are on the medium"
+    );
+    medium.stick(Some(to));
+    assert_eq!(
+        run(
+            &mut app,
+            &mut fs,
+            INS_MOVE_KEY,
+            0x82,
+            SLOT_AUTHENTICATION,
+            &[]
+        )
+        .0,
+        Sw::MEMORY_FAILURE,
+        "a destination that could not be probed was taken for a free one"
+    );
+    medium.stick(None);
+    assert_eq!(medium.value(from), src, "the source key moved");
+    assert_eq!(
+        medium.value(to),
+        dst,
+        "the destination key was written over"
+    );
+}
+
+/// Write a certificate object at `tag` (`5FC1xx`) with a recognisable body.
+fn put_cert<S: Storage>(app: &mut PivApplet, fs: &mut Fs<S>, tag: u8, fill: u8) {
+    let body = std::vec![fill; 40];
+    let mut obj = std::vec![0x5C, 0x03, 0x5F, 0xC1, tag, 0x53, body.len() as u8];
+    obj.extend_from_slice(&body);
+    assert_eq!(run(app, fs, INS_PUT_DATA, 0x3F, 0xFF, &obj).0, Sw::OK);
+}
+
+/// `MOVE KEY` read the source certificate and, finding none, DELETED the
+/// destination's, so one faulted probe destroyed both and still answered 9000. It
+/// reads no certificate now, so a stuck one neither stops the move nor is touched.
+#[test]
+fn a_faulted_certificate_probe_does_not_destroy_both_certificates() {
+    let (mut app, mut fs, medium, _rng, _pres) = moved_card();
+    put_cert(&mut app, &mut fs, 0x05, 0xA1); // 9A's certificate  -> 0xD205
+    put_cert(&mut app, &mut fs, 0x0D, 0xB2); // retired 82's      -> 0xD20D
+    let from = cert_fid_for_slot(SLOT_AUTHENTICATION).unwrap();
+    let to = cert_fid_for_slot(0x82).unwrap();
+    let (src, dst) = (medium.value(from), medium.value(to));
+    assert!(
+        src.is_some() && dst.is_some(),
+        "control: both are on the medium"
+    );
+
+    medium.stick(Some(from));
+    let sw = run(
+        &mut app,
+        &mut fs,
+        INS_MOVE_KEY,
+        0x82,
+        SLOT_AUTHENTICATION,
+        &[],
+    )
+    .0;
+    // The destruction first, then the status word: the loss is the finding.
+    assert_eq!(
+        medium.value(to),
+        dst,
+        "the destination's certificate is gone"
+    );
+    assert_eq!(medium.value(from), src, "and so is the source's");
+    assert_eq!(sw, Sw::OK, "a certificate the move never reads stopped it");
+}
+
+/// The moved key's metadata head is what `GET METADATA` and the PIN/touch gate read.
+/// `meta_find` answers the same `None` for a key with no head and for an EF_META read
+/// the flash refused, so a faulted probe stranded the key at the destination with no
+/// head at all. Reached with `stick_after`: `drop_slot_meta` reads EF_META first, so a
+/// plain `stick_once` never gets past it.
+#[test]
+fn a_faulted_meta_head_does_not_strand_the_moved_key() {
+    let (mut app, mut fs, medium, _rng, _pres) = moved_card();
+    medium.stick_after(rsk_fs::EF_META, 1);
+    assert_eq!(
+        run(
+            &mut app,
+            &mut fs,
+            INS_MOVE_KEY,
+            0x82,
+            SLOT_AUTHENTICATION,
+            &[]
+        )
+        .0,
+        Sw::MEMORY_FAILURE,
+        "a move that could not read the head it carries forward must refuse"
+    );
+    medium.stick(None);
+    let (sw, md) = run(
+        &mut app,
+        &mut fs,
+        INS_GET_METADATA,
+        0,
+        SLOT_AUTHENTICATION,
+        &[],
+    );
+    assert_eq!(
+        sw,
+        Sw::OK,
+        "the source slot still holds the key and its head"
+    );
+    assert_eq!(find_tag(&md, 0x01).unwrap(), &[ALGO_ECCP256]);
+}
+
+/// The tail read-back exists because a `remove` that FAILED leaves the source holding
+/// a live key. It asked `has_key`, which answers `false` for a probe the medium could
+/// not serve — so the move fell through to `meta_delete` and reported OK over the key
+/// it had just copied to a second slot.
+#[test]
+fn a_faulted_readback_does_not_report_a_move_that_left_the_key() {
+    let (mut app, mut fs, medium, _rng, _pres) = moved_card();
+    let src = key_fid(SLOT_AUTHENTICATION).get();
+    medium.refuse_remove(Some(src));
+    // Read 1 is the blob the move carries; read 2 is the tail read-back.
+    medium.stick_after(src, 1);
+    assert_eq!(
+        run(
+            &mut app,
+            &mut fs,
+            INS_MOVE_KEY,
+            0x82,
+            SLOT_AUTHENTICATION,
+            &[]
+        )
+        .0,
+        Sw::MEMORY_FAILURE,
+        "a move whose source delete failed must not answer OK over the live key"
+    );
+    medium.refuse_remove(None);
+    assert!(
+        medium.value(src).is_some(),
+        "the source key really is still there"
+    );
+}
+
+/// The empty-slot answer over a slot the medium merely could not read tells the host
+/// the slot is EMPTY, and a host that believes it fills the slot — over a live key.
+#[test]
+fn a_faulted_source_probe_does_not_report_the_slot_empty() {
+    let (mut app, mut fs, medium, _rng, _pres) = moved_card();
+    medium.stick(Some(key_fid(SLOT_AUTHENTICATION).get()));
+    assert_eq!(
+        run(
+            &mut app,
+            &mut fs,
+            INS_MOVE_KEY,
+            0x82,
+            SLOT_AUTHENTICATION,
+            &[]
+        )
+        .0,
+        Sw::MEMORY_FAILURE,
+        "a source slot the medium could not read was reported as an empty one"
+    );
+}
+
+/// Every guard in [`scan_files`] writes a FACTORY DEFAULT over the record it reads
+/// absent, and the fallible probe is what stops a flash fault from taking that arm.
+/// One row per guard, each aimed at its OWN fid: a persistent fault on the first
+/// record shadows every later guard, which is how most of these came to be held by
+/// nothing at all while the suite stayed green.
+#[test]
+fn every_scan_files_guard_refuses_its_own_faulted_probe() {
+    let rng = RefCell::new(TestRng(7));
+    let pres = RefCell::new(AlwaysConfirm);
+    let (backend, medium) = ProbeStuck::new();
+    let mut fs = Fs::new(backend);
+    fs.scan();
+    // A provisioned card: every record below is present, so every probe reaches the
+    // backend and the fault can land on it.
+    let mut app = PivApplet::new(SERIAL, HASH, None, &rng, &pres);
+    select(&mut app, &mut fs);
+
+    for (fid, what) in [
+        (EF_PIN, "the PIN verifier"),
+        (EF_PUK, "the PUK verifier"),
+        (EF_RETRIES, "the retry counters"),
+        (key_fid(SLOT_CARDMGM).get(), "the management key"),
+        (key_fid(SLOT_ATTESTATION).get(), "the F9 attestation key"),
+        (EF_ATTESTATION_CERT, "the F9 attestation certificate"),
+        (rsk_fs::EF_META, "the 9B metadata head"),
+    ] {
+        let before = medium.value(fid);
+        assert!(before.is_some(), "{what} is provisioned before the fault");
+        medium.stick(Some(fid));
+        let dev = Device {
+            serial_hash: &HASH,
+            serial_id: &SERIAL,
+            otp_key: None,
+            latched: false,
+        };
+        let sw = crate::files::scan_files(&dev, &mut fs, &mut TestRng(3));
+        medium.stick(None);
+        assert_eq!(
+            medium.value(fid),
+            before,
+            "a faulted probe replaced {what} with the factory default"
+        );
+        assert_eq!(
+            sw,
+            Err(Sw::MEMORY_FAILURE),
+            "a boot that could not read {what} must refuse, not re-provision"
+        );
+    }
+}
+
+/// `protect_mgm_key` rebuilds ADMIN DATA from the host's own record so the
+/// PIN-change timestamp and unrelated flag bits survive the on-panel protect.
+/// `Fs::read` answers the same `None` for "no host record" and for one the flash
+/// could not serve, and the absent arm rebuilds from EMPTY — so a faulted probe
+/// discarded the host's PivmanData and the rebuild made that permanent.
+#[test]
+fn a_faulted_pivman_probe_does_not_discard_the_host_record() {
+    let dev = Device {
+        serial_hash: &HASH,
+        serial_id: &SERIAL,
+        otp_key: None,
+        latched: false,
+    };
+    let (backend, medium) = ProbeStuck::new();
+    let mut fs = Fs::new(backend);
+    fs.scan();
+    let mut inner = vec![PIVMAN_FLAGS_TAG, 0x01, 0x01];
+    inner.extend_from_slice(&[PIVMAN_TS_TAG, 0x04, 0xDE, 0xAD, 0xBE, 0xEF]);
+    let mut admin = vec![PIVMAN_TAG, inner.len() as u8];
+    admin.extend_from_slice(&inner);
+    fs.put(EF_PIVMAN_DATA, &admin).unwrap();
+
+    medium.stick(Some(EF_PIVMAN_DATA));
+    let sw = protect_mgm_key(&dev, &mut fs, &mut TestRng(42));
+    medium.stick(None);
+    let mut out = [0u8; 64];
+    let n = fs.read(EF_PIVMAN_DATA, &mut out).unwrap();
+    assert_eq!(
+        find_tag(&out[2..n], PIVMAN_TS_TAG as u16),
+        Some(&[0xDE, 0xAD, 0xBE, 0xEF][..]),
+        "a faulted probe rebuilt ADMIN DATA without the host's timestamp"
+    );
+    assert_eq!(
+        sw,
+        Sw::MEMORY_FAILURE,
+        "a rebuild that could not read the record it carries forward must refuse"
+    );
+}
+
+/// `scan_files`' `have_meta` probe decides whether to REBUILD the 9B head, and the
+/// rebuild's surviving-key arm publishes `TOUCHPOLICY_NEVER` — the published default,
+/// because a touch policy is not recoverable from the sealed key. So a faulted
+/// `meta_find` there retires the gate the owner raised with `SET MGM KEY P2 = 0xFE`,
+/// at SELECT, with no authentication in front of it.
+///
+/// `stick_once`, not `stick`: a PERSISTENT EF_META fault is caught further down by
+/// `meta_add`'s own faulted-read guard, which answers the same MEMORY_FAILURE. This
+/// guard's whole force would then rest on that neighbour, and the test would pass
+/// with it reverted — which is exactly what a whole-suite run reported for it.
+#[test]
+fn a_faulted_meta_probe_at_select_does_not_retire_the_management_touch_gate() {
+    let (backend, medium) = ProbeStuck::new();
+    let rng = RefCell::new(TestRng(7));
+    let pres = RefCell::new(AlwaysConfirm);
+    let mut fs = Fs::new(backend);
+    fs.scan();
+    let mut app = PivApplet::new(SERIAL, HASH, None, &rng, &pres);
+    select(&mut app, &mut fs);
+    auth_mgm(&mut app, &mut fs);
+    let mut body = vec![ALGO_AES192, SLOT_CARDMGM, 24];
+    body.extend_from_slice(&DEFAULT_MGM);
+    assert_eq!(
+        run(&mut app, &mut fs, INS_SET_MGMKEY, 0xFF, 0xFE, &body).0,
+        Sw::OK
+    );
+    let mut head = [0u8; 8];
+    assert_eq!(
+        fs.meta_find(key_fid(SLOT_CARDMGM).get(), &mut head)
+            .map(|n| head[..n.min(head.len())][2]),
+        Some(TOUCHPOLICY_ALWAYS),
+        "control: the gate the owner raised"
+    );
+
+    let dev = Device {
+        serial_hash: &HASH,
+        serial_id: &SERIAL,
+        otp_key: None,
+        latched: false,
+    };
+    medium.stick_once(rsk_fs::EF_META);
+    let sw = crate::files::scan_files(&dev, &mut fs, &mut TestRng(3));
+    let mut head = [0u8; 8];
+    assert_eq!(
+        fs.meta_find(key_fid(SLOT_CARDMGM).get(), &mut head)
+            .map(|n| head[..n.min(head.len())][2]),
+        Some(TOUCHPOLICY_ALWAYS),
+        "a faulted EF_META probe rebuilt the head and retired the touch gate at SELECT"
+    );
+    assert_eq!(
+        sw,
+        Err(Sw::MEMORY_FAILURE),
+        "a boot that could not read the head it decides on must refuse"
+    );
+}
+
+/// SET MANAGEMENT KEY revokes the PIN-readable escrow last, and both of its
+/// `EF_PIVMAN_DATA` probes answered the same `None` for "no ADMIN DATA record" and
+/// for one the flash could not serve. The absent arm is "nothing to revoke", so a
+/// faulted probe answered `9000` with the flag still standing, and the flag is what
+/// makes GET DATA PRINTED synthesize the key from the 0x9B slot — by then the key
+/// the HOST just chose, handed to the PIN under a report of the escrow gone.
+///
+/// Both probes now run before the key is written, so a fault refuses the whole
+/// change with nothing written: the escrow and the key it holds stand as they were.
+/// Each probe reached on its own: a persistent fault stops at the first
+/// (`try_mgm_is_protected`), so only `stick_after(.., 1)` reaches the second.
+#[test]
+fn a_faulted_pivman_probe_does_not_report_an_escrow_revoked() {
+    let dev = Device {
+        serial_hash: &HASH,
+        serial_id: &SERIAL,
+        otp_key: None,
+        latched: false,
+    };
+    let printed_id = [0x5C, 0x03, 0x5F, 0xC1, 0x09];
+    let new_key = [0x5Au8; 32];
+    let mut set_key = vec![ALGO_AES256, SLOT_CARDMGM, new_key.len() as u8];
+    set_key.extend_from_slice(&new_key);
+    let card = |medium: &rsk_fs::storage::faults::ProbeMedium,
+                app: &mut PivApplet,
+                fs: &mut Fs<ProbeStuck>| {
+        select(app, fs);
+        auth_mgm(app, fs);
+        verify_pin(app, fs);
+        assert_eq!(protect_mgm_key(&dev, fs, &mut TestRng(42)), Sw::OK);
+        assert!(mgm_is_protected(fs), "the escrow is live");
+        assert!(medium.value(EF_PIVMAN_DATA).is_some());
+    };
+
+    // Control: on a medium that answers, the revocation happens and PRINTED stops
+    // yielding a key at all.
+    {
+        let rng = RefCell::new(TestRng(7));
+        let pres = RefCell::new(AlwaysConfirm);
+        let (backend, medium) = ProbeStuck::new();
+        let mut fs = Fs::new(backend);
+        fs.scan();
+        let mut app = PivApplet::new(SERIAL, HASH, None, &rng, &pres);
+        card(&medium, &mut app, &mut fs);
+        assert_eq!(
+            run(&mut app, &mut fs, INS_SET_MGMKEY, 0xFF, 0xFF, &set_key).0,
+            Sw::OK
+        );
+        assert!(!mgm_is_protected(&mut fs), "control: the escrow is revoked");
+        assert_eq!(
+            run(&mut app, &mut fs, INS_GET_DATA, 0x3F, 0xFF, &printed_id).0,
+            Sw::FILE_NOT_FOUND,
+            "control: PRINTED is an ordinary absent object again"
+        );
+    }
+
+    for skip in [0u32, 1] {
+        let rng = RefCell::new(TestRng(7));
+        let pres = RefCell::new(AlwaysConfirm);
+        let (backend, medium) = ProbeStuck::new();
+        let mut fs = Fs::new(backend);
+        fs.scan();
+        let mut app = PivApplet::new(SERIAL, HASH, None, &rng, &pres);
+        card(&medium, &mut app, &mut fs);
+
+        let (_, escrowed) = run(&mut app, &mut fs, INS_GET_DATA, 0x3F, 0xFF, &printed_id);
+        medium.stick_after(EF_PIVMAN_DATA, skip);
+        let sw = run(&mut app, &mut fs, INS_SET_MGMKEY, 0xFF, 0xFF, &set_key).0;
+        medium.stick(None);
+
+        assert_eq!(
+            sw,
+            Sw::MEMORY_FAILURE,
+            "skip={skip}: a probe the flash failed was taken for no escrow"
+        );
+        assert!(mgm_is_protected(&mut fs), "skip={skip}: the escrow went");
+        let (get_sw, body) = run(&mut app, &mut fs, INS_GET_DATA, 0x3F, 0xFF, &printed_id);
+        assert_eq!(get_sw, Sw::OK);
+        assert_eq!(
+            body, escrowed,
+            "skip={skip}: a refused change replaced the key the escrow holds"
+        );
+        assert!(
+            !body.windows(new_key.len()).any(|w| w == new_key),
+            "skip={skip}: the host's new key is in force"
+        );
+    }
+}
+
+/// PUT DATA refuses ordinary printed information while the escrow is live, because
+/// GET DATA would answer with the synthesized key and the stored object could never
+/// be read back. That refusal is a match guard over `mgm_is_protected`, so a faulted
+/// probe made it an unwritten branch: the write fell through to the generic object
+/// arm, was persisted, and was acknowledged `9000` — stored and hidden, the one
+/// outcome the arm exists to avoid.
+#[test]
+fn a_faulted_pivman_probe_does_not_admit_a_hidden_printed_write() {
+    let dev = Device {
+        serial_hash: &HASH,
+        serial_id: &SERIAL,
+        otp_key: None,
+        latched: false,
+    };
+    let rng = RefCell::new(TestRng(7));
+    let pres = RefCell::new(AlwaysConfirm);
+    let (backend, medium) = ProbeStuck::new();
+    let mut fs = Fs::new(backend);
+    fs.scan();
+    let mut app = PivApplet::new(SERIAL, HASH, None, &rng, &pres);
+    select(&mut app, &mut fs);
+    auth_mgm(&mut app, &mut fs);
+    assert_eq!(protect_mgm_key(&dev, &mut fs, &mut TestRng(42)), Sw::OK);
+    let printed_fid = data_object_fid(0x09).unwrap();
+    let mut put = vec![TAG_DATA_PATH, 0x03, 0x5F, 0xC1, 0x09, TAG_DATA_OBJECT, 0x04];
+    put.extend_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
+    assert_eq!(
+        run(&mut app, &mut fs, INS_PUT_DATA, 0x3F, 0xFF, &put).0,
+        Sw::CONDITIONS_NOT_SATISFIED,
+        "control: the escrow refuses the write on a medium that answers"
+    );
+    assert_eq!(medium.value(printed_fid), None, "control: nothing stored");
+
+    medium.stick_once(EF_PIVMAN_DATA);
+    let sw = run(&mut app, &mut fs, INS_PUT_DATA, 0x3F, 0xFF, &put).0;
+    medium.stick(None);
+    assert_eq!(
+        medium.value(printed_fid),
+        None,
+        "a faulted probe stored printed information under the live escrow, where \
+         GET DATA can never read it back"
+    );
+    assert_eq!(
+        sw,
+        Sw::MEMORY_FAILURE,
+        "a write that could not read the escrow it must not land under has to refuse"
+    );
+}
+
+/// A YubiKey 5.8.0 refuses an authenticated IMPORT with nothing but `6A80`, a bad
+/// slot as a bad algorithm or body (read twice over this matrix); without the
+/// management key every cell is `6982`.
+#[test]
+fn import_refuses_a_bad_slot_as_it_refuses_a_bad_body() {
+    let rng = RefCell::new(TestRng(7));
+    let pres = RefCell::new(AlwaysConfirm);
+    let mut app = PivApplet::new(SERIAL, HASH, None, &rng, &pres);
+    let mut fs = new_fs();
+    let mut ec_key = vec![0x06, 0x20];
+    ec_key.extend(1..=32u8);
+    for authed in [false, true] {
+        select(&mut app, &mut fs);
+        if authed {
+            auth_mgm(&mut app, &mut fs);
+        }
+        for p1 in [0x00, 0x07, ALGO_ECCP256, 0xFF] {
+            for p2 in [0x9A, 0x9B, 0x80, 0x00, 0x82] {
+                for body in [&[][..], &[0x01, 0x02], &ec_key] {
+                    let want = if !authed {
+                        Sw::SECURITY_STATUS_NOT_SATISFIED
+                    } else if p1 == ALGO_ECCP256 && matches!(p2, 0x9A | 0x82) && body == &ec_key[..]
+                    {
+                        Sw::OK
+                    } else {
+                        Sw::WRONG_DATA
+                    };
+                    assert_eq!(
+                        run(&mut app, &mut fs, INS_IMPORT_ASYM, p1, p2, body).0,
+                        want,
+                        "P1 {p1:02X} P2 {p2:02X} body {body:02X?}, authed={authed}"
+                    );
+                }
+            }
+        }
+    }
+    // No refused cell wrote anything: 9B and 80 name the management key and the PIN.
+    auth_mgm(&mut app, &mut fs);
+    verify_pin(&mut app, &mut fs);
+}
+
+/// A refused RSA import leaves the slot's key standing. The seal refused a pair it
+/// could not lay out for the CRT signer after the slot's metadata was dropped, so
+/// the key already there went unreachable. Each refusal is `6A80`, as a YubiKey's.
+#[test]
+fn a_refused_rsa_import_leaves_the_slots_key_standing() {
+    let rng = RefCell::new(TestRng(7));
+    let pres = RefCell::new(AlwaysConfirm);
+    let mut app = PivApplet::new(SERIAL, HASH, None, &rng, &pres);
+    let mut fs = new_fs();
+    select(&mut app, &mut fs);
+    auth_mgm(&mut app, &mut fs);
+    verify_pin(&mut app, &mut fs);
+    let mut scalar = vec![0x06, 32];
+    scalar.extend_from_slice(&[0x11u8; 32]);
+    assert_eq!(
+        run(
+            &mut app,
+            &mut fs,
+            INS_IMPORT_ASYM,
+            ALGO_ECCP256,
+            0x9A,
+            &scalar
+        )
+        .0,
+        Sw::OK
+    );
+    let before = run(&mut app, &mut fs, INS_GET_METADATA, 0, 0x9A, &[]);
+    assert_eq!(before.0, Sw::OK);
+    let tlv = |tag: u8, v: &[u8]| {
+        let mut out = vec![tag];
+        match v.len() {
+            n if n < 0x80 => out.push(n as u8),
+            n if n < 0x100 => out.extend_from_slice(&[0x81, n as u8]),
+            n => out.extend_from_slice(&[0x82, (n >> 8) as u8, n as u8]),
+        }
+        out.extend_from_slice(v);
+        out
+    };
+    // 2^(8·len) - k, big-endian.
+    let less = |len: usize, k: u8| {
+        let mut v = vec![0xFF; len];
+        v[len - 1] = 0u8.wrapping_sub(k);
+        v
+    };
+    // Each pair makes a modulus of the right byte length and is refused for one
+    // reason: primes of 1 and 255 bytes, the factor 3 in both, and primes of 224
+    // and 288 bytes where RSA-4096 takes 256 each.
+    for (algo, p, q, want) in [
+        (ALGO_RSA2048, vec![3], less(255, 3), Sw::WRONG_DATA),
+        (ALGO_RSA2048, less(128, 1), less(128, 7), Sw::WRONG_DATA),
+        (ALGO_RSA4096, less(224, 1), less(288, 3), Sw::WRONG_DATA),
+    ] {
+        let mut body = tlv(0x01, &p);
+        body.extend(tlv(0x02, &q));
+        assert_eq!(
+            run(&mut app, &mut fs, INS_IMPORT_ASYM, algo, 0x9A, &body).0,
+            want
+        );
+        assert_eq!(
+            run(&mut app, &mut fs, INS_GET_METADATA, 0, 0x9A, &[]),
+            before,
+            "a refused import ({want:?}) moved the slot"
+        );
+    }
+    assert_eq!(
+        sign_p256(&mut app, &mut fs, 0x9A),
+        Sw::OK,
+        "9A no longer signs"
+    );
+}
+
+/// MOVE KEY as a YubiKey 5.8.0 answers it, read twice: onto an occupied slot it
+/// is refused `6A80` and both keys stay; from an empty slot (onto a key too), or
+/// one that takes no key, `6A88`; onto itself or a slot that takes no key, `6A80`.
+#[test]
+fn move_key_refuses_as_a_yubikey_does_and_destroys_nothing() {
+    let rng = RefCell::new(TestRng(7));
+    let pres = RefCell::new(AlwaysConfirm);
+    let key = |b: u8| {
+        let mut s = vec![0x06, 32];
+        s.extend_from_slice(&[b; 32]);
+        s
+    };
+    let rows: [(&str, u8, u8, Sw); 13] = [
+        ("occupied", 0x9C, 0x9A, Sw::WRONG_DATA),
+        ("empty", 0x9D, 0x9A, Sw::OK),
+        ("from empty", 0x9E, 0x9D, Sw::REFERENCE_NOT_FOUND),
+        ("from empty onto a key", 0x9C, 0x9D, Sw::REFERENCE_NOT_FOUND),
+        ("onto itself", 0x9A, 0x9A, Sw::WRONG_DATA),
+        ("empty onto itself", 0x9D, 0x9D, Sw::WRONG_DATA),
+        ("FF onto itself", 0xFF, 0xFF, Sw::REFERENCE_NOT_FOUND),
+        ("delete", 0xFF, 0x9A, Sw::OK),
+        ("delete empty", 0xFF, 0x9D, Sw::REFERENCE_NOT_FOUND),
+        ("retired", 0x82, 0x9A, Sw::OK),
+        ("destination 00", 0x00, 0x9A, Sw::WRONG_DATA),
+        ("destination 9B", 0x9B, 0x9A, Sw::WRONG_DATA),
+        ("source 9B", 0x9C, 0x9B, Sw::REFERENCE_NOT_FOUND),
+    ];
+    for (name, to, from, want) in rows {
+        let mut app = PivApplet::new(SERIAL, HASH, None, &rng, &pres);
+        let mut fs = new_fs();
+        select(&mut app, &mut fs);
+        auth_mgm(&mut app, &mut fs);
+        for (slot, b) in [(0x9A, 0x11), (0x9C, 0x22)] {
+            let sw = run(
+                &mut app,
+                &mut fs,
+                INS_IMPORT_ASYM,
+                ALGO_ECCP256,
+                slot,
+                &key(b),
+            )
+            .0;
+            assert_eq!(sw, Sw::OK);
+        }
+        let slots = [0x9A, 0x9B, 0x9C];
+        let before: Vec<_> = slots
+            .iter()
+            .map(|&s| run(&mut app, &mut fs, INS_GET_METADATA, 0, s, &[]))
+            .collect();
+        assert_eq!(
+            run(&mut app, &mut fs, INS_MOVE_KEY, to, from, &[]).0,
+            want,
+            "{name}"
+        );
+        if want != Sw::OK {
+            let after: Vec<_> = slots
+                .iter()
+                .map(|&s| run(&mut app, &mut fs, INS_GET_METADATA, 0, s, &[]))
+                .collect();
+            assert_eq!(after, before, "{name}: a refused move changed a slot");
+        }
+    }
+}
+
+/// GET DATA as a YubiKey 5.8.0 answers it, read twice with the object absent and
+/// present: a tag list it cannot read, and any P1-P2 but `3FFF`, is `6A82`, as
+/// for an object it does not hold; a one-byte body stays every PIV command's `6A80`.
+#[test]
+fn get_data_refuses_what_it_cannot_read_as_a_yubikey_does() {
+    enum Want {
+        Is(Sw),
+        TheObject,
+    }
+    let rows: [(&str, &[u8], Want); 20] = [
+        ("no data", &[], Want::Is(Sw::FILE_NOT_FOUND)),
+        ("5C", &[0x5C], Want::Is(Sw::WRONG_DATA)),
+        ("5C00", &[0x5C, 0x00], Want::Is(Sw::FILE_NOT_FOUND)),
+        ("5C01, no byte", &[0x5C, 0x01], Want::Is(Sw::FILE_NOT_FOUND)),
+        ("discovery", &[0x5C, 0x01, 0x7E], Want::Is(Sw::OK)),
+        (
+            "5C027F61",
+            &[0x5C, 0x02, 0x7F, 0x61],
+            Want::Is(Sw::FILE_NOT_FOUND),
+        ),
+        ("5FC105", &[0x5C, 0x03, 0x5F, 0xC1, 0x05], Want::TheObject),
+        (
+            "unknown",
+            &[0x5C, 0x03, 0x5F, 0xC1, 0x99],
+            Want::Is(Sw::FILE_NOT_FOUND),
+        ),
+        (
+            "four-byte tag",
+            &[0x5C, 0x04, 0x5F, 0xC1, 0x05, 0x00],
+            Want::Is(Sw::FILE_NOT_FOUND),
+        ),
+        (
+            "short tag",
+            &[0x5C, 0x03, 0x5F, 0xC1],
+            Want::Is(Sw::FILE_NOT_FOUND),
+        ),
+        (
+            "long-form length",
+            &[0x5C, 0x81, 0x03, 0x5F, 0xC1, 0x05],
+            Want::Is(Sw::FILE_NOT_FOUND),
+        ),
+        (
+            "tag 53",
+            &[0x53, 0x03, 0x5F, 0xC1, 0x05],
+            Want::Is(Sw::FILE_NOT_FOUND),
+        ),
+        ("no 5C", &[0x5F, 0xC1, 0x05], Want::Is(Sw::FILE_NOT_FOUND)),
+        (
+            "trailing byte",
+            &[0x5C, 0x03, 0x5F, 0xC1, 0x05, 0x00],
+            Want::TheObject,
+        ),
+        (
+            "trailing list",
+            &[0x5C, 0x03, 0x5F, 0xC1, 0x05, 0x5C, 0x01],
+            Want::TheObject,
+        ),
+        (
+            "5C025FC1",
+            &[0x5C, 0x02, 0x5F, 0xC1],
+            Want::Is(Sw::FILE_NOT_FOUND),
+        ),
+        (
+            "5FFF00",
+            &[0x5C, 0x03, 0x5F, 0xFF, 0x00],
+            Want::Is(Sw::FILE_NOT_FOUND),
+        ),
+        // Its low three bytes name 5FC105, which a read that kept them would find.
+        (
+            "four-byte 005FC105",
+            &[0x5C, 0x04, 0x00, 0x5F, 0xC1, 0x05],
+            Want::Is(Sw::FILE_NOT_FOUND),
+        ),
+        // PIN-gated, and no PIN is verified: the P1-P2 is judged before the PIN.
+        (
+            "5FC103",
+            &[0x5C, 0x03, 0x5F, 0xC1, 0x03],
+            Want::Is(Sw::SECURITY_STATUS_NOT_SATISFIED),
+        ),
+        // Synthesized for the Windows minidriver, where a reset YubiKey has none.
+        ("CHUID", &[0x5C, 0x03, 0x5F, 0xC1, 0x02], Want::Is(Sw::OK)),
+    ];
+    let rng = RefCell::new(TestRng(7));
+    let pres = RefCell::new(AlwaysConfirm);
+    let mut app = PivApplet::new(SERIAL, HASH, None, &rng, &pres);
+    let mut fs = new_fs();
+    select(&mut app, &mut fs);
+    auth_mgm(&mut app, &mut fs);
+    for present in [false, true] {
+        if present {
+            let obj = [
+                0x5C, 0x03, 0x5F, 0xC1, 0x05, 0x53, 0x05, 0x70, 0x03, 1, 2, 3,
+            ];
+            assert_eq!(
+                run(&mut app, &mut fs, INS_PUT_DATA, 0x3F, 0xFF, &obj).0,
+                Sw::OK
+            );
+        }
+        for (p1, p2) in [(0x3F, 0xFF), (0x3F, 0xFE), (0x00, 0x00)] {
+            for (name, body, want) in &rows {
+                let want = match want {
+                    _ if body.len() == 1 => Sw::WRONG_DATA,
+                    _ if (p1, p2) != (0x3F, 0xFF) => Sw::FILE_NOT_FOUND,
+                    Want::Is(sw) => *sw,
+                    Want::TheObject if present => Sw::OK,
+                    Want::TheObject => Sw::FILE_NOT_FOUND,
+                };
+                assert_eq!(
+                    run(&mut app, &mut fs, INS_GET_DATA, p1, p2, body).0,
+                    want,
+                    "{name} at {p1:02X}{p2:02X}, object present: {present}"
+                );
+            }
+        }
+    }
+}
+
+/// The discovery object byte for byte as a YubiKey 5.8.0 serves it: the full PIV
+/// AID, then a PIN usage policy of `40 00`. RS-Key answered `40 10`, a second byte
+/// that ranks the application PIN above a global PIN it does not have.
+#[test]
+fn discovery_is_a_yubikeys_to_the_byte() {
+    let rng = RefCell::new(TestRng(7));
+    let pres = RefCell::new(AlwaysConfirm);
+    let mut app = PivApplet::new(SERIAL, HASH, None, &rng, &pres);
+    let mut fs = new_fs();
+    select(&mut app, &mut fs);
+    let yubikey = [
+        0x7E, 0x12, 0x4F, 0x0B, 0xA0, 0x00, 0x00, 0x03, 0x08, 0x00, 0x00, 0x10, 0x00, 0x01, 0x00,
+        0x5F, 0x2F, 0x02, 0x40, 0x00,
+    ];
+    let (sw, body) = run(
+        &mut app,
+        &mut fs,
+        INS_GET_DATA,
+        0x3F,
+        0xFF,
+        &[0x5C, 0x01, 0x7E],
+    );
+    assert_eq!((sw, body.as_slice()), (Sw::OK, &yubikey[..]));
+}
+
+/// MOVE KEY and its delete (`to` = `FF`) as a YubiKey 5.8.0 runs them, read twice:
+/// the key moves with its metadata, and no certificate object is read, written or
+/// removed. RS-Key carried the source's certificate and deleted the destination's.
+#[test]
+fn move_key_leaves_every_certificate_where_it_was() {
+    let rng = RefCell::new(TestRng(7));
+    let pres = RefCell::new(AlwaysConfirm);
+    let mut app = PivApplet::new(SERIAL, HASH, None, &rng, &pres);
+    let mut fs = new_fs();
+    select(&mut app, &mut fs);
+    auth_mgm(&mut app, &mut fs);
+    let template = gen_template(ALGO_ECCP256);
+    let cert = |app: &mut PivApplet, fs: &mut Fs<RamStorage>, tag: u8| {
+        run(
+            app,
+            fs,
+            INS_GET_DATA,
+            0x3F,
+            0xFF,
+            &[0x5C, 0x03, 0x5F, 0xC1, tag],
+        )
+    };
+    let has_key = |app: &mut PivApplet, fs: &mut Fs<RamStorage>, slot: u8| {
+        run(app, fs, INS_GET_METADATA, 0, slot, &[]).0 == Sw::OK
+    };
+    let delete_cert = |app: &mut PivApplet, fs: &mut Fs<RamStorage>, tag: u8| {
+        let obj = [0x5C, 0x03, 0x5F, 0xC1, tag, 0x53, 0x00];
+        assert_eq!(run(app, fs, INS_PUT_DATA, 0x3F, 0xFF, &obj).0, Sw::OK);
+    };
+    // (key slot, its certificate object's tag) for the slots below.
+    let (s9a, s9c, s9d, s9e, s82, s83) = (
+        (0x9A, 0x05),
+        (0x9C, 0x0A),
+        (0x9D, 0x0B),
+        (0x9E, 0x01),
+        (0x82, 0x0D),
+        (0x83, 0x0E),
+    );
+    for (slot, _) in [s9a, s9e, s82] {
+        assert_eq!(
+            run(&mut app, &mut fs, INS_ASYM_KEYGEN, 0, slot, &template).0,
+            Sw::OK
+        );
+    }
+    // Each certificate is a marker the moves must leave byte for byte; 82 keeps its
+    // key with no certificate, and 9D and 83 hold a certificate with no key.
+    delete_cert(&mut app, &mut fs, s82.1);
+    for (_, tag) in [s9a, s9e, s9d, s83] {
+        put_cert(&mut app, &mut fs, tag, tag);
+    }
+    let before: Vec<_> = [s9a, s9c, s9d, s9e, s82, s83]
+        .iter()
+        .map(|&(_, tag)| cert(&mut app, &mut fs, tag))
+        .collect();
+    for (name, to, from) in [
+        ("key and certificate onto an empty slot", s9c.0, s9a.0),
+        ("key and certificate onto a certificate", s9d.0, s9e.0),
+        ("a key alone onto a certificate", s83.0, s82.0),
+        ("the delete of a key beside its certificate", 0xFF, s9d.0),
+    ] {
+        assert_eq!(
+            run(&mut app, &mut fs, INS_MOVE_KEY, to, from, &[]).0,
+            Sw::OK,
+            "{name}"
+        );
+        assert!(
+            !has_key(&mut app, &mut fs, from),
+            "{name}: the source key stayed"
+        );
+        assert!(
+            to == 0xFF || has_key(&mut app, &mut fs, to),
+            "{name}: the key did not arrive"
+        );
+        let after: Vec<_> = [s9a, s9c, s9d, s9e, s82, s83]
+            .iter()
+            .map(|&(_, tag)| cert(&mut app, &mut fs, tag))
+            .collect();
+        assert_eq!(after, before, "{name}: a certificate object changed");
+    }
+}
+
+/// A YubiKey's IMPORT and GENERATE write no certificate, so a slot's certificate is
+/// whatever a host put there, through every key the slot gets: a MOVE away, an IMPORT,
+/// two GENERATEs, a delete, and a key moved in.
+#[test]
+fn a_slots_certificate_outlives_every_key_it_gets() {
+    let rng = RefCell::new(TestRng(7));
+    let pres = RefCell::new(AlwaysConfirm);
+    let mut app = PivApplet::new(SERIAL, HASH, None, &rng, &pres);
+    let mut fs = new_fs();
+    select(&mut app, &mut fs);
+    auth_mgm(&mut app, &mut fs);
+    let template = gen_template(ALGO_ECCP256);
+    let generate = |app: &mut PivApplet, fs: &mut Fs<RamStorage>, slot: u8| {
+        run(app, fs, INS_ASYM_KEYGEN, 0, slot, &template).0
+    };
+    let cert = |app: &mut PivApplet, fs: &mut Fs<RamStorage>, tag: u8| {
+        run(
+            app,
+            fs,
+            INS_GET_DATA,
+            0x3F,
+            0xFF,
+            &[0x5C, 0x03, 0x5F, 0xC1, tag],
+        )
+    };
+    // 9C's keys come and go with no certificate ever written for them.
+    assert_eq!(generate(&mut app, &mut fs, 0x9C), Sw::OK);
+    assert_eq!(generate(&mut app, &mut fs, 0x9C), Sw::OK);
+    assert_eq!(cert(&mut app, &mut fs, 0x0A).0, Sw::FILE_NOT_FOUND);
+    // A host's certificate in 9A, kept through each step.
+    assert_eq!(generate(&mut app, &mut fs, 0x9A), Sw::OK);
+    put_cert(&mut app, &mut fs, 0x05, 0xC5);
+    let host = cert(&mut app, &mut fs, 0x05);
+    assert_eq!(host.0, Sw::OK);
+    let mut import = vec![0x06, 32];
+    import.extend_from_slice(&[0x33; 32]);
+    let steps: [(&str, u8, u8, &[u8]); 5] = [
+        ("MOVE 9A to 82", INS_MOVE_KEY, 0x82, &[]),
+        ("IMPORT into 9A", INS_IMPORT_ASYM, ALGO_ECCP256, &import),
+        (
+            "GENERATE over the imported key",
+            INS_ASYM_KEYGEN,
+            0,
+            &template,
+        ),
+        (
+            "GENERATE over the generated key",
+            INS_ASYM_KEYGEN,
+            0,
+            &template,
+        ),
+        ("delete 9A's key", INS_MOVE_KEY, 0xFF, &[]),
+    ];
+    for (name, ins, p1, body) in steps {
+        assert_eq!(
+            run(&mut app, &mut fs, ins, p1, 0x9A, body).0,
+            Sw::OK,
+            "{name}"
+        );
+        assert_eq!(
+            cert(&mut app, &mut fs, 0x05),
+            host,
+            "{name} touched 9A's certificate"
+        );
+    }
+    // A key moved in from 9C, and then a GENERATE.
+    assert_eq!(
+        run(&mut app, &mut fs, INS_MOVE_KEY, 0x9A, 0x9C, &[]).0,
+        Sw::OK
+    );
+    assert_eq!(generate(&mut app, &mut fs, 0x9A), Sw::OK);
+    assert_eq!(
+        cert(&mut app, &mut fs, 0x05),
+        host,
+        "a key moved in let GENERATE replace it"
+    );
+}
+
+/// A certificate for the slot's own key, what an older build's GENERATE wrote, stays
+/// through the next GENERATE too: a YubiKey keeps whatever the object holds.
+#[test]
+fn an_older_builds_certificate_for_the_key_stays_through_a_generate() {
+    let rng = RefCell::new(TestRng(7));
+    let pres = RefCell::new(AlwaysConfirm);
+    let mut app = PivApplet::new(SERIAL, HASH, None, &rng, &pres);
+    let mut fs = new_fs();
+    select(&mut app, &mut fs);
+    auth_mgm(&mut app, &mut fs);
+    let template = gen_template(ALGO_ECCP256);
+    let (sw, resp) = run(&mut app, &mut fs, INS_ASYM_KEYGEN, 0, 0x9A, &template);
+    assert_eq!(sw, Sw::OK);
+    let point = ec_point_of(&resp);
+    let mut inner = vec![0x70, point.len() as u8];
+    inner.extend_from_slice(&point);
+    inner.extend_from_slice(&[0x71, 0x01, 0x00]);
+    let mut put = vec![0x5C, 0x03, 0x5F, 0xC1, 0x05, 0x53, inner.len() as u8];
+    put.extend_from_slice(&inner);
+    assert_eq!(
+        run(&mut app, &mut fs, INS_PUT_DATA, 0x3F, 0xFF, &put).0,
+        Sw::OK
+    );
+    let read = [0x5C, 0x03, 0x5F, 0xC1, 0x05];
+    let before = run(&mut app, &mut fs, INS_GET_DATA, 0x3F, 0xFF, &read);
+    assert_eq!(before.0, Sw::OK);
+    assert_eq!(
+        run(&mut app, &mut fs, INS_ASYM_KEYGEN, 0, 0x9A, &template).0,
+        Sw::OK
+    );
+    assert_eq!(
+        run(&mut app, &mut fs, INS_GET_DATA, 0x3F, 0xFF, &read),
+        before,
+        "a GENERATE dropped the certificate of the key it replaced"
+    );
+}
+
+/// The RSA path the board's keygen finishes through writes none either: the slot's
+/// object stays absent, and then a host's, across RSA GENERATEs of two keys.
+#[test]
+fn an_rsa_generate_writes_no_certificate_either() {
+    let rng = RefCell::new(TestRng(7));
+    let pres = RefCell::new(AlwaysConfirm);
+    let mut app = PivApplet::new(SERIAL, HASH, None, &rng, &pres);
+    let mut fs = new_fs();
+    select(&mut app, &mut fs);
+    auth_mgm(&mut app, &mut fs);
+    let cert_9a = |app: &mut PivApplet, fs: &mut Fs<RamStorage>| {
+        run(
+            app,
+            fs,
+            INS_GET_DATA,
+            0x3F,
+            0xFF,
+            &[0x5C, 0x03, 0x5F, 0xC1, 0x05],
+        )
+    };
+    let key = rsk_rsa::generate_rsa(&mut crate::RsaRng(&mut TestRng(99)), 1024).unwrap();
+    let other = rsk_rsa::generate_rsa(&mut crate::RsaRng(&mut TestRng(100)), 1024).unwrap();
+    let pol = [PINPOLICY_ONCE, TOUCHPOLICY_NEVER];
+    let mut resp = [0u8; 1024];
+    let (_, sw) = app.rsa_generate_finish(&mut fs, &mut TestRng(5), 0x9A, pol, &key, &mut resp);
+    assert_eq!(sw, Sw::OK);
+    assert_eq!(
+        cert_9a(&mut app, &mut fs).0,
+        Sw::FILE_NOT_FOUND,
+        "an RSA GENERATE wrote a certificate"
+    );
+    put_cert(&mut app, &mut fs, 0x05, 0xC5);
+    let host = cert_9a(&mut app, &mut fs);
+    let (_, sw) = app.rsa_generate_finish(&mut fs, &mut TestRng(6), 0x9A, pol, &other, &mut resp);
+    assert_eq!(sw, Sw::OK);
+    assert_eq!(
+        cert_9a(&mut app, &mut fs),
+        host,
+        "an RSA GENERATE replaced the host's certificate"
+    );
+}
+
+/// GENERATE drops the slot's metadata head before it writes the key, as IMPORT does, so
+/// a head it cannot read refuses the command with nothing written. Writing the key first
+/// left the new key under the old key's policies once the head write failed.
+#[test]
+fn a_faulted_head_refuses_generate_before_it_writes() {
+    let key = key_fid(SLOT_AUTHENTICATION).get();
+    let rsa = rsk_rsa::generate_rsa(&mut crate::RsaRng(&mut TestRng(99)), 1024).unwrap();
+    let mut wrong = Vec::new();
+    for (name, once, via_rsa) in [
+        ("EC, for good", false, false),
+        ("RSA, for good", false, true),
+        ("EC, one fault", true, false),
+        ("RSA, one fault", true, true),
+    ] {
+        let (mut app, mut fs, medium, _rng, _pres) = moved_card();
+        let before = medium.value(key);
+        assert!(before.is_some(), "{name}: control");
+        if once {
+            medium.stick_once(rsk_fs::EF_META);
+        } else {
+            medium.stick(Some(rsk_fs::EF_META));
+        }
+        let sw = if via_rsa {
+            let pol = [PINPOLICY_ALWAYS, TOUCHPOLICY_ALWAYS];
+            let mut resp = [0u8; 1024];
+            let slot = SLOT_AUTHENTICATION;
+            app.rsa_generate_finish(&mut fs, &mut TestRng(5), slot, pol, &rsa, &mut resp)
+                .1
+        } else {
+            let template = gen_template(ALGO_ECCP256);
+            run(
+                &mut app,
+                &mut fs,
+                INS_ASYM_KEYGEN,
+                0,
+                SLOT_AUTHENTICATION,
+                &template,
+            )
+            .0
+        };
+        medium.stick(None);
+        let kept = medium.value(key) == before;
+        if (sw, kept) != (Sw::MEMORY_FAILURE, true) {
+            wrong.push(format!("{name}: {sw:?}, key kept {kept}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A PUT DATA body `5C 03 id 53 <len> body`, the length in its shortest form.
+fn object_body(id: [u8; 3], body: &[u8]) -> Vec<u8> {
+    let mut d = vec![TAG_DATA_PATH, 0x03];
+    d.extend_from_slice(&id);
+    d.push(TAG_DATA_OBJECT);
+    match body.len() {
+        n @ 0..=0x7F => d.push(n as u8),
+        n @ 0x80..=0xFF => d.extend_from_slice(&[0x81, n as u8]),
+        n => d.extend_from_slice(&[0x82, (n >> 8) as u8, n as u8]),
+    }
+    d.extend_from_slice(body);
+    d
+}
+
+/// The pool's live files, read off the store rather than through `is_piv_fid`, the
+/// predicate the reset test holds to them.
+fn pooled<S: Storage>(fs: &mut Fs<S>) -> usize {
+    let mut fids = Vec::new();
+    fs.for_each_key(&mut |fid| {
+        if crate::objects::POOL.contains(&fid) && !fids.contains(&fid) {
+            fids.push(fid);
+        }
+    });
+    fids.len()
+}
+
+fn put_object<S: Storage>(app: &mut PivApplet, fs: &mut Fs<S>, n: u16, body: &[u8]) -> Sw {
+    let id = [0x5F, (n >> 8) as u8, n as u8];
+    run(app, fs, INS_PUT_DATA, 0x3F, 0xFF, &object_body(id, body)).0
+}
+
+fn get_object<S: Storage>(app: &mut PivApplet, fs: &mut Fs<S>, n: u16) -> (Sw, Vec<u8>) {
+    let id = [0x5F, (n >> 8) as u8, n as u8];
+    run(
+        app,
+        fs,
+        INS_GET_DATA,
+        0x3F,
+        0xFF,
+        &object_body(id, &[])[..5],
+    )
+}
+
+/// Any `5Fxxxx` outside the fixed map is an object of its own, stored, read back,
+/// rewritten in place and deleted as a YubiKey 5.8.0 does — the Yubico minidriver's
+/// `5FFF10`–`5FFF15` among them. `5FFF01` and ids that are not `5F` stay refused.
+#[test]
+fn the_pool_keeps_any_5f_object_a_yubikey_keeps() {
+    let rng = RefCell::new(TestRng(7));
+    let pres = RefCell::new(AlwaysConfirm);
+    let mut app = PivApplet::new(SERIAL, HASH, None, &rng, &pres);
+    let mut fs = new_fs();
+    select(&mut app, &mut fs);
+    auth_mgm(&mut app, &mut fs);
+    let put = |app: &mut PivApplet, fs: &mut Fs<RamStorage>, id: [u8; 3], body: &[u8]| {
+        run(app, fs, INS_PUT_DATA, 0x3F, 0xFF, &object_body(id, body)).0
+    };
+    let get = |app: &mut PivApplet, fs: &mut Fs<RamStorage>, id: [u8; 3]| {
+        run(
+            app,
+            fs,
+            INS_GET_DATA,
+            0x3F,
+            0xFF,
+            &object_body(id, &[])[..5],
+        )
+    };
+    let ids = [
+        [0x5F, 0x00, 0x00],
+        [0x5F, 0x12, 0x34],
+        [0x5F, 0xFF, 0xFF],
+        [0x5F, 0xFF, 0x10],
+        [0x5F, 0xFF, 0x15],
+        [0x5F, 0xFF, 0x02],
+        [0x5F, 0xC1, 0xF0],
+        [0x5F, 0xC1, 0xFF],
+    ];
+    for (i, id) in ids.iter().enumerate() {
+        assert_eq!(
+            put(&mut app, &mut fs, *id, &[i as u8; 3]),
+            Sw::OK,
+            "{id:02X?}"
+        );
+    }
+    for (i, id) in ids.iter().enumerate() {
+        let want = vec![TAG_DATA_OBJECT, 3, i as u8, i as u8, i as u8];
+        assert_eq!(get(&mut app, &mut fs, *id), (Sw::OK, want), "{id:02X?}");
+    }
+    assert_eq!(pooled(&mut fs), ids.len(), "control: one file each");
+    assert_eq!(put(&mut app, &mut fs, ids[3], b"new"), Sw::OK);
+    let want = [&[TAG_DATA_OBJECT, 3][..], b"new"].concat();
+    assert_eq!(get(&mut app, &mut fs, ids[3]), (Sw::OK, want));
+    assert_eq!(pooled(&mut fs), ids.len(), "a rewrite stored a second copy");
+    // Deleted, then deleted again: `9000` both times, as on a YubiKey.
+    for _ in 0..2 {
+        assert_eq!(put(&mut app, &mut fs, ids[3], &[]), Sw::OK);
+    }
+    assert_eq!(get(&mut app, &mut fs, ids[3]).0, Sw::FILE_NOT_FOUND);
+    assert_eq!(pooled(&mut fs), ids.len() - 1);
+    for id in [[0x5F, 0xFF, 0x01], [0xDF, 0x00, 0x00], [0x12, 0x34, 0x56]] {
+        assert_eq!(
+            put(&mut app, &mut fs, id, b"x"),
+            Sw::WRONG_DATA,
+            "{id:02X?}"
+        );
+    }
+}
+
+/// The pool takes a body up to `MAX_OBJECT` and `6700` past it, as a YubiKey answers
+/// past its own limit, and 256 objects, then `6A84` as a full YubiKey does; an object
+/// it holds can still be rewritten, and a deleted one's file is taken again.
+#[test]
+fn the_pool_takes_max_object_and_answers_6a84_when_full() {
+    let rng = RefCell::new(TestRng(7));
+    let pres = RefCell::new(AlwaysConfirm);
+    let mut app = PivApplet::new(SERIAL, HASH, None, &rng, &pres);
+    let mut fs = new_fs();
+    select(&mut app, &mut fs);
+    auth_mgm(&mut app, &mut fs);
+    let put = |app: &mut PivApplet, fs: &mut Fs<RamStorage>, n: u16, body: &[u8]| {
+        let id = [0x5F, (n >> 8) as u8, n as u8];
+        run(app, fs, INS_PUT_DATA, 0x3F, 0xFF, &object_body(id, body)).0
+    };
+    let big = vec![0xA5; MAX_OBJECT];
+    assert_eq!(put(&mut app, &mut fs, 0, &big), Sw::OK);
+    let (sw, back) = run(
+        &mut app,
+        &mut fs,
+        INS_GET_DATA,
+        0x3F,
+        0xFF,
+        &[TAG_DATA_PATH, 0x03, 0x5F, 0x00, 0x00],
+    );
+    assert_eq!((sw, &back[4..]), (Sw::OK, &big[..]));
+    assert_eq!(
+        put(&mut app, &mut fs, 1, &[0xA5; MAX_OBJECT + 1]),
+        Sw::WRONG_LENGTH
+    );
+    for n in 1..256 {
+        assert_eq!(put(&mut app, &mut fs, n, &[n as u8]), Sw::OK, "object {n}");
+    }
+    assert_eq!(pooled(&mut fs), 256, "control: the pool is full");
+    assert_eq!(put(&mut app, &mut fs, 256, b"x"), Sw::FILE_FULL);
+    assert_eq!(put(&mut app, &mut fs, 7, b"again"), Sw::OK, "a held object");
+    assert_eq!(put(&mut app, &mut fs, 5, &[]), Sw::OK);
+    assert_eq!(put(&mut app, &mut fs, 256, b"x"), Sw::OK, "a freed file");
+}
+
+/// The pool holds 32 KiB of bodies in all, then answers `6A84` as a full YubiKey
+/// does; a rewrite is judged by what it adds, and a delete makes room again.
+#[test]
+fn the_pool_holds_its_byte_budget_and_no_more() {
+    let rng = RefCell::new(TestRng(7));
+    let pres = RefCell::new(AlwaysConfirm);
+    let mut app = PivApplet::new(SERIAL, HASH, None, &rng, &pres);
+    let mut fs = new_fs();
+    select(&mut app, &mut fs);
+    auth_mgm(&mut app, &mut fs);
+    let full = crate::objects::POOL_BYTES / MAX_OBJECT;
+    let rest = crate::objects::POOL_BYTES - full * MAX_OBJECT;
+    for n in 0..full as u16 {
+        assert_eq!(
+            put_object(&mut app, &mut fs, n, &vec![0x11; MAX_OBJECT]),
+            Sw::OK
+        );
+    }
+    let next = full as u16;
+    let big = vec![0x22; MAX_OBJECT];
+    assert_eq!(put_object(&mut app, &mut fs, next, &big), Sw::FILE_FULL);
+    assert_eq!(
+        put_object(&mut app, &mut fs, next, &vec![0x33; rest]),
+        Sw::OK
+    );
+    assert_eq!(put_object(&mut app, &mut fs, next + 1, b"x"), Sw::FILE_FULL);
+    assert_eq!(
+        put_object(&mut app, &mut fs, 0, &big),
+        Sw::OK,
+        "a same-size rewrite"
+    );
+    assert_eq!(put_object(&mut app, &mut fs, next, &[]), Sw::OK);
+    assert_eq!(
+        put_object(&mut app, &mut fs, next + 1, &vec![0x44; rest]),
+        Sw::OK
+    );
+    // A held object growing in place is charged its growth: one byte past the budget.
+    assert_eq!(put_object(&mut app, &mut fs, 0, &[]), Sw::OK);
+    let grown = 0x100;
+    assert_eq!(
+        put_object(&mut app, &mut fs, grown, &vec![0x55; MAX_OBJECT - 1]),
+        Sw::OK
+    );
+    assert_eq!(put_object(&mut app, &mut fs, 0, b"x"), Sw::OK);
+    assert_eq!(
+        put_object(&mut app, &mut fs, grown, &vec![0x55; MAX_OBJECT]),
+        Sw::FILE_FULL,
+        "a held object grew past the budget"
+    );
+}
+
+/// A rewrite lands in its object's own file even when a file before it is free:
+/// written into the free one it would leave the old copy behind as a second.
+#[test]
+fn a_rewrite_behind_a_freed_file_stays_in_its_own() {
+    let rng = RefCell::new(TestRng(7));
+    let pres = RefCell::new(AlwaysConfirm);
+    let mut app = PivApplet::new(SERIAL, HASH, None, &rng, &pres);
+    let mut fs = new_fs();
+    select(&mut app, &mut fs);
+    auth_mgm(&mut app, &mut fs);
+    assert_eq!(put_object(&mut app, &mut fs, 1, b"one"), Sw::OK);
+    assert_eq!(put_object(&mut app, &mut fs, 2, b"two"), Sw::OK);
+    assert_eq!(put_object(&mut app, &mut fs, 1, &[]), Sw::OK);
+    assert_eq!(put_object(&mut app, &mut fs, 2, b"TWO"), Sw::OK);
+    assert_eq!(pooled(&mut fs), 1, "the rewrite stored a second copy");
+    let want = [&[TAG_DATA_OBJECT, 3][..], b"TWO"].concat();
+    assert_eq!(get_object(&mut app, &mut fs, 2), (Sw::OK, want));
+    assert_eq!(get_object(&mut app, &mut fs, 1).0, Sw::FILE_NOT_FOUND);
+}
+
+/// A fixed object takes the same `MAX_OBJECT` a pooled one does.
+#[test]
+fn a_fixed_object_takes_max_object_and_no_more() {
+    let rng = RefCell::new(TestRng(7));
+    let pres = RefCell::new(AlwaysConfirm);
+    let mut app = PivApplet::new(SERIAL, HASH, None, &rng, &pres);
+    let mut fs = new_fs();
+    select(&mut app, &mut fs);
+    auth_mgm(&mut app, &mut fs);
+    let id = [0x5F, 0xC1, 0x05];
+    let put = |app: &mut PivApplet, fs: &mut Fs<RamStorage>, n: usize| {
+        run(
+            app,
+            fs,
+            INS_PUT_DATA,
+            0x3F,
+            0xFF,
+            &object_body(id, &vec![0x5A; n]),
+        )
+        .0
+    };
+    assert_eq!(put(&mut app, &mut fs, MAX_OBJECT), Sw::OK);
+    assert_eq!(put(&mut app, &mut fs, MAX_OBJECT + 1), Sw::WRONG_LENGTH);
+}
+
+/// A write or delete the medium refuses is `6581`, not the `6A84` of a store with no
+/// room — for a pooled object as for a fixed one.
+#[test]
+fn a_refused_pool_write_or_delete_answers_6581() {
+    let rng: &'static _ = Box::leak(Box::new(RefCell::new(TestRng(7))));
+    let pres: &'static _ = Box::leak(Box::new(RefCell::new(AlwaysConfirm)));
+    let (backend, medium) = Cut::new();
+    let mut fs = Fs::new(backend);
+    fs.scan();
+    let mut app = PivApplet::new(SERIAL, HASH, None, rng, pres);
+    select(&mut app, &mut fs);
+    auth_mgm(&mut app, &mut fs);
+    medium.arm(0);
+    assert_eq!(put_object(&mut app, &mut fs, 7, b"x"), Sw::MEMORY_FAILURE);
+    let fixed = object_body([0x5F, 0xC1, 0x05], b"x");
+    assert_eq!(
+        run(&mut app, &mut fs, INS_PUT_DATA, 0x3F, 0xFF, &fixed).0,
+        Sw::MEMORY_FAILURE
+    );
+    medium.arm(u32::MAX);
+    let (mut app, mut fs, medium, _rng, _pres) = moved_card();
+    assert_eq!(put_object(&mut app, &mut fs, 7, b"x"), Sw::OK);
+    let first = *crate::objects::POOL.start();
+    medium.refuse_remove(Some(first));
+    assert_eq!(put_object(&mut app, &mut fs, 7, &[]), Sw::MEMORY_FAILURE);
+    medium.refuse_remove(None);
+    assert!(
+        medium.value(first).is_some(),
+        "control: the object is still held"
+    );
+}
+
+/// A fault on the body read, after the walk found the object, is `6581` rather than
+/// the `6A82` of an object never stored.
+#[test]
+fn a_faulted_pool_body_read_is_6581() {
+    let (mut app, mut fs, medium, _rng, _pres) = moved_card();
+    assert_eq!(put_object(&mut app, &mut fs, 7, b"x"), Sw::OK);
+    medium.stick_after(*crate::objects::POOL.start(), 1);
+    assert_eq!(get_object(&mut app, &mut fs, 7).0, Sw::MEMORY_FAILURE);
+}
+
+/// A pooled record is the object id's low two bytes, then its body; one shorter
+/// than that tag names no object, and no write takes its file.
+#[test]
+fn a_pool_record_is_its_id_tag_and_body() {
+    let (mut app, mut fs, medium, _rng, _pres) = moved_card();
+    let first = *crate::objects::POOL.start();
+    fs.put(first, &[0x5F]).unwrap();
+    assert_eq!(get_object(&mut app, &mut fs, 0x5F00).0, Sw::FILE_NOT_FOUND);
+    assert_eq!(put_object(&mut app, &mut fs, 0x1234, b"xyz"), Sw::OK);
+    assert_eq!(
+        medium.value(first),
+        Some(vec![0x5F]),
+        "a short record was taken"
+    );
+    assert_eq!(
+        medium.value(first + 1),
+        Some(vec![0x12, 0x34, b'x', b'y', b'z'])
+    );
+}
+
+/// A PIV reset takes the pool with the rest of the applet's files, and its delete
+/// budget covers them: every data object, cached point and pool file held at once
+/// is more than the 768 the budget was before the pool.
+#[test]
+fn a_piv_reset_takes_the_pool() {
+    let dev = Device {
+        serial_hash: &HASH,
+        serial_id: &SERIAL,
+        otp_key: None,
+        latched: false,
+    };
+    let mut fs = new_fs();
+    for fid in (0xD100..=0xD17F)
+        .chain(0xD200..=0xD2EF)
+        .chain(0xD400..=0xD4FF)
+    {
+        fs.put(fid, &[0x41]).unwrap();
+    }
+    for n in 0..256 {
+        crate::objects::write(&mut fs, 0x5F_00_00 + n, b"minidriver").unwrap();
+    }
+    // Counted off the ranges planted, not through `is_piv_fid`, the predicate under test.
+    let planted = 0x80 + 0xF0 + 0x100 + pooled(&mut fs);
+    assert!(
+        planted > 768 + 32,
+        "control: past the old budget by more than a sweep batch"
+    );
+    assert_eq!(reset_files(&dev, &mut fs, &mut TestRng(3)), Ok(()));
+    assert_eq!(pooled(&mut fs), 0, "the reset left pool objects");
+}
+
+/// A pool probe the medium cannot serve refuses. Read as absent it would store a
+/// second copy beside the one it missed, or answer `6A82` over an object it holds.
+#[test]
+fn a_faulted_pool_probe_refuses_and_stores_no_second_copy() {
+    let (mut app, mut fs, medium, _rng, _pres) = moved_card();
+    let id = [0x5F, 0xFF, 0x10];
+    let first = *crate::objects::POOL.start();
+    let put = |app: &mut PivApplet, fs: &mut Fs<ProbeStuck>, body: &[u8]| {
+        run(app, fs, INS_PUT_DATA, 0x3F, 0xFF, &object_body(id, body)).0
+    };
+    assert_eq!(put(&mut app, &mut fs, b"one"), Sw::OK);
+    assert!(
+        medium.value(first).is_some(),
+        "control: the pool's first file"
+    );
+    medium.stick_once(first);
+    assert_eq!(put(&mut app, &mut fs, b"two"), Sw::MEMORY_FAILURE);
+    assert_eq!(pooled(&mut fs), 1, "a faulted probe stored a second copy");
+    medium.stick_once(first);
+    let get = run(
+        &mut app,
+        &mut fs,
+        INS_GET_DATA,
+        0x3F,
+        0xFF,
+        &object_body(id, &[])[..5],
+    );
+    assert_eq!(get.0, Sw::MEMORY_FAILURE, "a faulted probe read as absent");
+    assert_eq!(
+        run(
+            &mut app,
+            &mut fs,
+            INS_GET_DATA,
+            0x3F,
+            0xFF,
+            &object_body(id, &[])[..5]
+        ),
+        (Sw::OK, vec![TAG_DATA_OBJECT, 3, b'o', b'n', b'e'])
+    );
+}
+
+/// A store with no room answers PUT DATA `6A84`, as a full YubiKey does, not the `6581`
+/// of a medium that failed: for a fixed object as for a pooled one.
+#[test]
+fn a_full_store_answers_put_data_6a84() {
+    let rng = RefCell::new(TestRng(7));
+    let pres = RefCell::new(AlwaysConfirm);
+    let mut app = PivApplet::new(SERIAL, HASH, None, &rng, &pres);
+    let mut fs = new_fs();
+    select(&mut app, &mut fs);
+    auth_mgm(&mut app, &mut fs);
+    // Spend the shared file budget on records outside every applet's range.
+    for n in 0..fs.free_dynamic() {
+        fs.put(0x3000 + n as u16, &[1]).unwrap();
+    }
+    for id in [[0x5F, 0xC1, 0x05], [0x5F, 0x00, 0x00]] {
+        assert_eq!(
+            run(
+                &mut app,
+                &mut fs,
+                INS_PUT_DATA,
+                0x3F,
+                0xFF,
+                &object_body(id, b"x")
+            )
+            .0,
+            Sw::FILE_FULL,
+            "{id:02X?}"
+        );
+    }
+}
+
+/// PIV PUT DATA as a YubiKey 5.8.0 answers it, read twice: without the management
+/// key `6982` whatever the request but a one-byte body; with it, `6A80` to a P1-P2
+/// other than `3FFF` and to a body not `5C 03 <id>` then `53` in its shortest form.
+#[test]
+fn put_data_reads_its_body_as_a_yubikey_does() {
+    let rng = RefCell::new(TestRng(7));
+    let pres = RefCell::new(AlwaysConfirm);
+    let mut app = PivApplet::new(SERIAL, HASH, None, &rng, &pres);
+    let mut fs = new_fs();
+    select(&mut app, &mut fs);
+    let put = |app: &mut PivApplet, fs: &mut Fs<RamStorage>, p1: u8, p2: u8, body: &[u8]| {
+        run(app, fs, INS_PUT_DATA, p1, p2, body).0
+    };
+    let read = |app: &mut PivApplet, fs: &mut Fs<RamStorage>, tag: u8| {
+        run(
+            app,
+            fs,
+            INS_GET_DATA,
+            0x3F,
+            0xFF,
+            &[0x5C, 0x03, 0x5F, 0xC1, tag],
+        )
+    };
+    let good = [0x5C, 0x03, 0x5F, 0xC1, 0x05, 0x53, 0x01, 0xAA];
+    let unauthenticated: [(u8, u8, &[u8]); 6] = [
+        (0x3F, 0xFF, &good),
+        (0x3F, 0xFE, &good),
+        (0x00, 0x00, &good),
+        (0x3F, 0xFF, &[]),
+        (0x3F, 0xFF, &good[..5]),
+        (0x3F, 0xFF, &[0x7E, 0x00]),
+    ];
+    for (p1, p2, body) in unauthenticated {
+        assert_eq!(
+            put(&mut app, &mut fs, p1, p2, body),
+            Sw::SECURITY_STATUS_NOT_SATISFIED,
+            "no management key, {p1:02X}{p2:02X} {body:02X?}"
+        );
+    }
+    // A one-byte body is every PIV command's `6A80`, and it comes before the key.
+    assert_eq!(put(&mut app, &mut fs, 0x3F, 0xFF, &[0x5C]), Sw::WRONG_DATA);
+    auth_mgm(&mut app, &mut fs);
+    for (p1, p2) in [
+        (0x3F, 0xFE),
+        (0x00, 0x00),
+        (0x3F, 0x00),
+        (0x00, 0xFF),
+        (0xFF, 0xFF),
+    ] {
+        assert_eq!(
+            put(&mut app, &mut fs, p1, p2, &good),
+            Sw::WRONG_DATA,
+            "{p1:02X}{p2:02X}"
+        );
+    }
+    assert_eq!(read(&mut app, &mut fs, 0x05).0, Sw::FILE_NOT_FOUND);
+    let indefinite = [
+        &[0x5C, 0x03, 0x5F, 0xC1, 0x05, 0x53, 0x80][..],
+        &[0x42; 0x80],
+    ]
+    .concat();
+    let refused: [(&str, &[u8]); 19] = [
+        ("empty", &[]),
+        ("5C alone", &good[..5]),
+        ("53 alone", &good[5..]),
+        ("two-byte tag", &[0x5C, 0x02, 0x5F, 0xC1, 0x53, 0x01, 0xAA]),
+        (
+            "four-byte tag",
+            &[0x5C, 0x04, 0x00, 0x5F, 0xC1, 0x05, 0x53, 0x01, 0xAA],
+        ),
+        ("empty tag", &[0x5C, 0x00, 0x53, 0x01, 0xAA]),
+        (
+            "53 overruns",
+            &[0x5C, 0x03, 0x5F, 0xC1, 0x05, 0x53, 0x02, 0xAA],
+        ),
+        (
+            "53 before 5C",
+            &[0x53, 0x01, 0xAA, 0x5C, 0x03, 0x5F, 0xC1, 0x05],
+        ),
+        (
+            "53 81 01",
+            &[0x5C, 0x03, 0x5F, 0xC1, 0x05, 0x53, 0x81, 0x01, 0xAA],
+        ),
+        (
+            "53 82 0001",
+            &[0x5C, 0x03, 0x5F, 0xC1, 0x05, 0x53, 0x82, 0x00, 0x01, 0xAA],
+        ),
+        (
+            "53 80",
+            &[0x5C, 0x03, 0x5F, 0xC1, 0x05, 0x53, 0x80, 0xAA, 0x00, 0x00],
+        ),
+        (
+            "5C 81 03",
+            &[0x5C, 0x81, 0x03, 0x5F, 0xC1, 0x05, 0x53, 0x01, 0xAA],
+        ),
+        (
+            "two 5C",
+            &[
+                0x5C, 0x03, 0x5F, 0xC1, 0x05, 0x5C, 0x03, 0x5F, 0xC1, 0x0A, 0x53, 0x01, 0xAA,
+            ],
+        ),
+        (
+            "54 for 53",
+            &[0x5C, 0x03, 0x5F, 0xC1, 0x05, 0x54, 0x01, 0xAA],
+        ),
+        (
+            "a byte before 5C",
+            &[0x00, 0x5C, 0x03, 0x5F, 0xC1, 0x05, 0x53, 0x01, 0xAA],
+        ),
+        ("an ID cut short", &[0x5C, 0x03, 0x5F, 0xC1]),
+        ("53 80 over 128 bytes", &indefinite),
+        ("discovery", &[0x7E, 0x00]),
+        ("BIT group template", &[0x7F, 0x61, 0x00]),
+    ];
+    for (name, body) in refused {
+        assert_eq!(
+            put(&mut app, &mut fs, 0x3F, 0xFF, body),
+            Sw::WRONG_DATA,
+            "{name}"
+        );
+        for tag in [0x05, 0x0A] {
+            assert_eq!(
+                read(&mut app, &mut fs, tag).0,
+                Sw::FILE_NOT_FOUND,
+                "{name} stored 5FC1{tag:02X}"
+            );
+        }
+    }
+    // Taken: the object is the first `53`, and what follows it is not read.
+    let long = [
+        &[0x5C, 0x03, 0x5F, 0xC1, 0x05, 0x53, 0x81, 0x80][..],
+        &[0x42; 0x80],
+    ]
+    .concat();
+    let form = |len: &[u8], fill: u8, n: usize| {
+        [
+            &[0x5C, 0x03, 0x5F, 0xC1, 0x05, 0x53][..],
+            len,
+            &vec![fill; n],
+        ]
+        .concat()
+    };
+    let (short, one, two) = (
+        form(&[0x7F], 0x43, 0x7F),
+        form(&[0x81, 0xFF], 0x44, 0xFF),
+        form(&[0x82, 0x01, 0x00], 0x45, 0x100),
+    );
+    let taken: [(&str, &[u8], &[u8]); 6] = [
+        (
+            "a trailing byte",
+            &[0x5C, 0x03, 0x5F, 0xC1, 0x05, 0x53, 0x01, 0xAA, 0xFF],
+            &[0xAA],
+        ),
+        (
+            "a second 53",
+            &[
+                0x5C, 0x03, 0x5F, 0xC1, 0x05, 0x53, 0x01, 0xAA, 0x53, 0x01, 0xBB,
+            ],
+            &[0xAA],
+        ),
+        ("53 81 80", &long, &[0x42; 0x80]),
+        ("53 7F", &short, &[0x43; 0x7F]),
+        ("53 81 FF", &one, &[0x44; 0xFF]),
+        ("53 82 0100", &two, &[0x45; 0x100]),
+    ];
+    for (name, body, object) in taken {
+        assert_eq!(put(&mut app, &mut fs, 0x3F, 0xFF, body), Sw::OK, "{name}");
+        let (sw, got) = read(&mut app, &mut fs, 0x05);
+        assert_eq!(sw, Sw::OK, "{name}");
+        assert_eq!(find_tag(&got, 0x53), Some(object), "{name}");
+    }
+    // An empty `53` deletes, whether or not there is an object to delete.
+    for _ in 0..2 {
+        assert_eq!(
+            put(
+                &mut app,
+                &mut fs,
+                0x3F,
+                0xFF,
+                &[0x5C, 0x03, 0x5F, 0xC1, 0x05, 0x53, 0x00]
+            ),
+            Sw::OK
+        );
+        assert_eq!(read(&mut app, &mut fs, 0x05).0, Sw::FILE_NOT_FOUND);
+    }
+}
+
+/// RSA IMPORT refusals a YubiKey 5.8.0 makes, read twice, all `6A80` with the slot
+/// kept: a prime sent wider than half the modulus, a short modulus, `p = q`, and
+/// composite factors, which RS-Key stored as a key that refused every signature.
+#[test]
+fn rsa_import_refuses_a_key_a_yubikey_refuses() {
+    use rsk_rsa::vectors::{N1024_HEX, P_HEX, Q_HEX, hex};
+    let rng = RefCell::new(TestRng(7));
+    let pres = RefCell::new(AlwaysConfirm);
+    let mut app = PivApplet::new(SERIAL, HASH, None, &rng, &pres);
+    let mut fs = new_fs();
+    select(&mut app, &mut fs);
+    auth_mgm(&mut app, &mut fs);
+    let template = gen_template(ALGO_ECCP256);
+    assert_eq!(
+        run(&mut app, &mut fs, INS_ASYM_KEYGEN, 0, 0x9A, &template).0,
+        Sw::OK
+    );
+    let before = run(&mut app, &mut fs, INS_GET_METADATA, 0, 0x9A, &[]);
+    let (p, q, composite) = (hex(P_HEX), hex(Q_HEX), hex(N1024_HEX));
+    assert!(
+        rsk_rsa::rsa_from_pqe(&[0x01, 0x00, 0x01], &composite, &p).is_some(),
+        "the composite pair assembles, so only the trial signature can refuse it"
+    );
+    // Two 1017-bit primes in 128-byte fields: the widths hold, the modulus is 255 bytes.
+    let p1017 = hex(
+        "01fd0790b5c0ef2a339d6dba60b8341cdb84bad62f16e4f52e7bb84c2a843f969f0707f838383987e35118ce7e6e0d5d6572b0cb5303cf51f12cd90e89e587ef4dd4a5ab206424484805e322a7c3440f1e7b8828de09be2f12675bab240d2b99c940ceaf72651e94a448e03c067b2cd62fca48f7180c6010659f3aae18476085",
+    );
+    let q1017 = hex(
+        "01d69e1125599be3014de8443bf1fd257f6382f8ed0640e270900cacd72e480eba5928124737175e8eab66c6e58a74fe24b55a6ef82a621fdbac5bd6b91ee421b05c2aa372ddfad45bd84cddcdc200df74647ce677f06dc99c2e54ec5da58c24f5f66ce8d5d29983d652d6587b591f1f9872fd3360ad7833abd4689054e10f03",
+    );
+    let tlvs = |fields: &[(u8, &[u8])]| {
+        let mut b = Vec::new();
+        for (tag, v) in fields {
+            b.extend_from_slice(&[*tag, 0x81, v.len() as u8]);
+            b.extend_from_slice(v);
+        }
+        b
+    };
+    let zero_led = |v: &[u8]| [&[0][..], v].concat();
+    for (name, body) in [
+        ("composite p", tlvs(&[(1, &composite), (2, &p)])),
+        (
+            "p with a leading zero",
+            tlvs(&[(1, &zero_led(&p)), (2, &q)]),
+        ),
+        (
+            "q with a leading zero",
+            tlvs(&[(1, &p), (2, &zero_led(&q))]),
+        ),
+        ("a 255-byte modulus", tlvs(&[(1, &p1017), (2, &q1017)])),
+        ("p = q", tlvs(&[(1, &p), (2, &p)])),
+    ] {
+        assert_eq!(
+            run(
+                &mut app,
+                &mut fs,
+                INS_IMPORT_ASYM,
+                ALGO_RSA2048,
+                0x9A,
+                &body
+            )
+            .0,
+            Sw::WRONG_DATA,
+            "{name}"
+        );
+        assert_eq!(
+            run(&mut app, &mut fs, INS_GET_METADATA, 0, 0x9A, &[]),
+            before,
+            "{name}: the refusal moved the slot"
+        );
+    }
+    // Control: the same primes, with CRT fields a YubiKey takes whatever they hold.
+    let junk = [0x5A; 128];
+    let good = tlvs(&[(1, &p), (2, &q), (3, &junk), (4, &junk), (5, &junk)]);
+    assert_eq!(
+        run(
+            &mut app,
+            &mut fs,
+            INS_IMPORT_ASYM,
+            ALGO_RSA2048,
+            0x9A,
+            &good
+        )
+        .0,
+        Sw::OK
+    );
+    let (sw, meta) = run(&mut app, &mut fs, INS_GET_METADATA, 0, 0x9A, &[]);
+    assert_eq!(
+        (sw, find_tag(&meta, 0x01)),
+        (Sw::OK, Some(&[ALGO_RSA2048][..]))
+    );
+}
+
+/// MOVE KEY 9A → 82, cut at every mutation. The source goes only once the
+/// destination holds the key, so no cut loses it; the destination's head lands after
+/// its key, so a cut can leave the moved key there with no head, which the use-time
+/// gate refuses (`6A88`) rather than serve under a default PIN or touch policy.
+#[test]
+fn a_torn_move_key_never_loses_the_key_or_serves_it_headless() {
+    let rng = RefCell::new(TestRng(7));
+    let pres = RefCell::new(AlwaysConfirm);
+    let app_on = || PivApplet::new(SERIAL, HASH, None, &rng, &pres);
+    assert!(!rsk_fs::cut::sweep_restarts(
+        || {
+            let (mut fs, medium) = new_cut_fs();
+            let mut app = app_on();
+            select(&mut app, &mut fs);
+            auth_mgm(&mut app, &mut fs);
+            let tmpl = gen_template(ALGO_ECCP256);
+            assert_eq!(
+                run(&mut app, &mut fs, INS_ASYM_KEYGEN, 0, 0x9A, &tmpl).0,
+                Sw::OK
+            );
+            (fs, medium)
+        },
+        |fs| {
+            let mut app = app_on();
+            select(&mut app, fs);
+            auth_mgm(&mut app, fs);
+            run(&mut app, fs, INS_MOVE_KEY, 0x82, 0x9A, &[]).0 == Sw::OK
+        },
+        |fs| {
+            let _ = files::scan_files(
+                &Device {
+                    serial_hash: &HASH,
+                    serial_id: &SERIAL,
+                    otp_key: None,
+                    latched: false,
+                },
+                fs,
+                &mut TestRng(91),
+            );
+        },
+        |fs, budget, _second, completed, medium| {
+            let held: Vec<u8> = [0x9A, 0x82]
+                .into_iter()
+                .filter(|&s| fs.has_key(key_fid(s)))
+                .collect();
+            assert!(
+                !held.is_empty(),
+                "budget {budget}: the key is gone — {:?}",
+                medium.ops()
+            );
+            let mut app = app_on();
+            select(&mut app, fs);
+            verify_pin(&mut app, fs);
+            for slot in held {
+                let headed = fs.meta_find(key_fid(slot).get(), &mut [0u8; 8]).is_some();
+                let want = if headed {
+                    Sw::OK
+                } else {
+                    Sw::REFERENCE_NOT_FOUND
+                };
+                assert_eq!(
+                    sign_p256(&mut app, fs, slot),
+                    want,
+                    "budget {budget}: slot {slot:#04x}, head {headed} — {:?}",
+                    medium.ops()
+                );
+            }
+            if completed {
+                assert!(
+                    !fs.has_key(key_fid(0x9A))
+                        && fs.meta_find(key_fid(0x82).get(), &mut [0u8; 8]).is_some(),
+                    "budget {budget}: MOVE answered OK and did not finish"
+                );
+            }
+        },
+    ));
+}
+
+// The read-fault sweep lives in its own file; it needs this module's fixtures.
+#[path = "reads_tests.rs"]
+mod reads;
+
+/// SET MANAGEMENT KEY under a cut and a faulted read; its own file, it needs this
+/// module's fixtures.
+#[path = "mgmkey_tests.rs"]
+mod mgmkey;
+
+/// ECDSA challenge lengths at GENERAL AUTHENTICATE; its own file, it needs this
+/// module's fixtures.
+#[path = "ecdsa_tests.rs"]
+mod ecdsa;
+
+#[test]
+fn set_retries_requires_mgmt_not_just_pin() {
+    let rng = RefCell::new(TestRng(7));
+    let pres = RefCell::new(AlwaysConfirm);
+    let mut app = PivApplet::new(SERIAL, HASH, None, &rng, &pres);
+    let mut fs = new_fs();
+    select(&mut app, &mut fs);
+    verify_pin(&mut app, &mut fs);
+    let (sw, _) = run(&mut app, &mut fs, INS_SET_RETRIES, 5, 4, &[]);
+    assert_eq!(sw, Sw::SECURITY_STATUS_NOT_SATISFIED);
+}
+
+#[path = "keygen_bounds_tests.rs"]
+mod keygen_bounds_tests;
+
+#[path = "command_bounds_tests.rs"]
+mod command_bounds_tests;
+
+#[path = "mgm_fault_bounds_tests.rs"]
+mod mgm_fault_bounds_tests;
+
+#[path = "pin_decisions_tests.rs"]
+mod pin_decisions;
+
+#[path = "auth_decisions_tests.rs"]
+mod auth_decisions;
+
+#[path = "handshake_decisions_tests.rs"]
+mod handshake_decisions;
+
+#[path = "attestation_bounds_tests.rs"]
+mod attestation_bounds;
+
+#[path = "move_decisions_tests.rs"]
+mod move_decisions;
+
+#[path = "service_fault_decisions_tests.rs"]
+mod service_fault_decisions;
+
+#[path = "cache_retirement_tests.rs"]
+mod cache_retirement;
+
+#[path = "attestation_recovery_tests.rs"]
+mod attestation_recovery;
+
+#[path = "coverage_boundaries_tests.rs"]
+mod coverage_boundaries;
+
+#[path = "restart_tests.rs"]
+mod restarts;
+
+#[path = "stored_damage_tests.rs"]
+mod stored_damage;
+
+#[test]
+fn an_unknown_stored_slot_algorithm_cannot_enter_a_private_operation() {
+    let rng = RefCell::new(TestRng(7));
+    let presence = RefCell::new(AlwaysConfirm);
+    let mut app = PivApplet::new(SERIAL, HASH, None, &rng, &presence);
+    let mut fs = new_fs();
+    select(&mut app, &mut fs);
+    auth_mgm(&mut app, &mut fs);
+    assert_eq!(
+        run(
+            &mut app,
+            &mut fs,
+            INS_ASYM_KEYGEN,
+            0,
+            SLOT_AUTHENTICATION,
+            &gen_template(ALGO_ECCP256)
+        )
+        .0,
+        Sw::OK
+    );
+    fs.meta_add(
+        key_fid(SLOT_AUTHENTICATION).get(),
+        &[0xFF, PINPOLICY_NEVER, TOUCHPOLICY_NEVER, ORIGIN_GENERATED],
+    )
+    .unwrap();
+    let generation = fs.write_gen();
+    let (sw, output) = run(
+        &mut app,
+        &mut fs,
+        INS_AUTHENTICATE,
+        0xFF,
+        SLOT_AUTHENTICATION,
+        &[0x7C, 5, 0x82, 0, 0x81, 1, 0],
+    );
+    assert_eq!(sw, Sw::WRONG_DATA);
+    assert!(output.is_empty());
+    assert_eq!(fs.write_gen(), generation);
+}
+
+#[test]
+fn an_imported_key_survives_a_refused_optional_public_cache_reload() {
+    let dev = Device {
+        serial_hash: &HASH,
+        serial_id: &SERIAL,
+        otp_key: None,
+        latched: false,
+    };
+    let (backend, medium) = ProbeStuck::new();
+    let mut fs = Fs::new(backend);
+    fs.scan();
+    files::scan_files(&dev, &mut fs, &mut TestRng(7)).unwrap();
+    let scalar = [0x33; 32];
+    let mut body = vec![0x06, 32];
+    body.extend_from_slice(&scalar);
+    let session = Session {
+        has_mgm: true,
+        ..Default::default()
+    };
+    medium.stick_once(key_fid(SLOT_AUTHENTICATION).get());
+    assert_eq!(
+        keygen::import(
+            &session,
+            &dev,
+            &mut fs,
+            &mut TestRng(7),
+            ALGO_ECCP256,
+            SLOT_AUTHENTICATION,
+            &body
+        ),
+        Sw::OK
+    );
+    assert!(!fs.has_data(files::pubkey_fid(SLOT_AUTHENTICATION)));
+    let mut metadata = [0; 128];
+    assert_eq!(
+        fs.meta_find(key_fid(SLOT_AUTHENTICATION).get(), &mut metadata),
+        Some(4)
+    );
+    assert_eq!(
+        &metadata[..4],
+        &[
+            ALGO_ECCP256,
+            PINPOLICY_ONCE,
+            TOUCHPOLICY_NEVER,
+            ORIGIN_IMPORTED
+        ]
+    );
+    let loaded = seal::load_ec_key(&dev, &mut fs, key_fid(SLOT_AUTHENTICATION)).unwrap();
+    let expected = PrivKey::from_scalar(Curve::P256, &scalar).unwrap();
+    let mut actual_point = [0; MAX_EC_POINT];
+    let mut expected_point = [0; MAX_EC_POINT];
+    assert_eq!(
+        loaded.public_point(&mut actual_point).unwrap(),
+        expected.public_point(&mut expected_point).unwrap()
+    );
+    assert_eq!(actual_point, expected_point);
+}
+
+#[path = "move_absence_tests.rs"]
+mod move_absence;
+
+#[path = "raw_record_contract_tests.rs"]
+mod raw_record_contracts;

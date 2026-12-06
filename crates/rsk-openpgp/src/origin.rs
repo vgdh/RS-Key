@@ -38,12 +38,22 @@ fn slot_idx(pk: KeyFid) -> usize {
 
 /// The origin to report for the key in slot `pk`.
 pub fn of<S: Storage>(fs: &mut Fs<S>, pk: KeyFid) -> u8 {
+    read_all(fs)
+        .get(slot_idx(pk))
+        .copied()
+        .unwrap_or(ORIGIN_IMPORTED)
+}
+
+pub(crate) fn read_all<S: Storage>(fs: &mut Fs<S>) -> [u8; KEY_SLOTS] {
     let mut rec = [0u8; KEY_SLOTS];
-    let idx = slot_idx(pk);
-    match fs.read(EF_KEY_ORIGIN, &mut rec) {
-        Some(n) if idx < n.min(rec.len()) && rec[idx] == ORIGIN_GENERATED => ORIGIN_GENERATED,
-        _ => ORIGIN_IMPORTED,
+    let count = fs.read(EF_KEY_ORIGIN, &mut rec).unwrap_or(0);
+    let mut origins = [ORIGIN_IMPORTED; KEY_SLOTS];
+    for (origin, byte) in origins.iter_mut().zip(rec.iter()).take(count) {
+        if *byte == ORIGIN_GENERATED {
+            *origin = ORIGIN_GENERATED;
+        }
     }
+    origins
 }
 
 /// Record `origin` for slot `pk`, leaving the other slots as they were.
@@ -56,12 +66,24 @@ pub fn of<S: Storage>(fs: &mut Fs<S>, pk: KeyFid) -> u8 {
 pub fn mark<S: Storage>(fs: &mut Fs<S>, pk: KeyFid, origin: u8) -> Result<(), Sw> {
     let mut rec = [0u8; KEY_SLOTS];
     // A short record from an older build leaves the slots it did not cover at 0,
-    // which `of` already reads as imported.
-    let _ = fs.read(EF_KEY_ORIGIN, &mut rec);
-    rec[slot_idx(pk)] = origin;
+    // which `of` already reads as imported. A FAILED read is not that: the zeroed
+    // buffer is written straight back, so it resets every OTHER slot's origin to
+    // imported — the one claim this DO exists to make.
+    if fs.try_read(EF_KEY_ORIGIN, &mut rec).is_err() {
+        return Err(Sw::MEMORY_FAILURE);
+    }
+    *rec.get_mut(slot_idx(pk)).ok_or(Sw::WRONG_DATA)? = origin;
     fs.put(EF_KEY_ORIGIN, &rec).map_err(|_| Sw::MEMORY_FAILURE)
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::indexing_slicing,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::cast_possible_truncation,
+    reason = "a test's fixture is its own bound, and a panic is its failure report"
+)]
 #[path = "origin_tests.rs"]
 mod tests;

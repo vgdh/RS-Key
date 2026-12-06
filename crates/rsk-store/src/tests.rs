@@ -15,6 +15,8 @@
 
 extern crate std;
 
+pub(crate) use nor_faults::flash::{Effect, FaultFlash, Io, Rule};
+
 use core::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::vec;
@@ -56,11 +58,23 @@ impl NorFlashError for FlashFault {
 #[derive(Clone)]
 struct SharedMock {
     bytes: Rc<RefCell<Vec<u8>>>,
-    /// Every read from here on fails. A NOR power cut never produces this (a torn
-    /// write yields deterministic bytes, not a read error), so it stands for the
-    /// real thing: a chip or bus fault, which `Fs` must not memoise as absence.
+    /// Every read from here on fails, unconditionally and for every address —
+    /// which no torn write produces (a cut corrupts one item header, and the walk
+    /// skips that one). It stands for a chip or bus fault, which `Fs` must not
+    /// memoise as absence.
     fail_reads: Rc<Cell<bool>>,
+    /// Reads overlapping this window fail while every other address answers
+    /// normally: ONE unreadable page, the fault `fail_reads` cannot pose and the
+    /// only one that tells this fork from upstream 8.0.0 (patch item 2).
+    fail_reads_in: Rc<RefCell<Option<Range<u32>>>>,
+    /// Where that window refused its first read, so a test can say WHICH read the
+    /// walk died on — the page's own state probe, or an item inside the page.
+    refused_at: Rc<Cell<Option<u32>>>,
     written: Rc<Cell<u64>>,
+    // A single program fails before changing bits; later programs can clean up.
+    fail_write_after: Rc<Cell<Option<usize>>>,
+    programs: Rc<RefCell<Vec<u32>>>,
+    refused_program: Rc<Cell<Option<usize>>>,
 }
 
 impl SharedMock {
@@ -68,8 +82,34 @@ impl SharedMock {
         Self {
             bytes: Rc::new(RefCell::new(vec![0xFF; COUNTER.end as usize])),
             fail_reads: Rc::new(Cell::new(false)),
+            fail_reads_in: Rc::new(RefCell::new(None)),
+            refused_at: Rc::new(Cell::new(None)),
             written: Rc::new(Cell::new(0)),
+            fail_write_after: Rc::new(Cell::new(None)),
+            programs: Rc::new(RefCell::new(Vec::new())),
+            refused_program: Rc::new(Cell::new(None)),
         }
+    }
+
+    /// Fail every read of the one page starting at `page_addr` — a single bad
+    /// sector, which is what a walk meets at a page boundary mid-enumeration;
+    /// `fail_reads` is the whole-chip fault, which it meets on its first read.
+    fn fail_reads_on_page(&self, page_addr: u32) {
+        *self.fail_reads_in.borrow_mut() = Some(page_addr..page_addr + SECTOR as u32);
+    }
+
+    /// Whether a read of `len` bytes at `offset` touches the faulted page.
+    fn reads_faulted(&self, offset: u32, len: usize) -> bool {
+        self.fail_reads_in
+            .borrow()
+            .as_ref()
+            .is_some_and(|w| offset < w.end && w.start < offset + len as u32)
+    }
+
+    /// Address of the first read the faulted page refused; `None` if it never
+    /// fired, which is a fixture that armed nothing.
+    fn refused_at(&self) -> Option<u32> {
+        self.refused_at.get()
     }
 
     /// A copy of one flash window, for asserting a region was left alone.
@@ -90,6 +130,25 @@ impl SharedMock {
     }
 }
 
+pub(crate) fn flash_for_authenticated_tests() -> impl MultiwriteNorFlash + Clone {
+    let flash = SharedMock::new();
+    flash
+        .bytes
+        .borrow_mut()
+        .resize(MAIN.end as usize + 128 * 1024, 0xFF);
+    flash
+}
+
+pub(crate) fn fault_flash_for_authenticated_tests() -> FaultFlash {
+    let flash = FaultFlash::new();
+    flash
+        .inner
+        .bytes
+        .borrow_mut()
+        .resize(MAIN.end as usize + 128 * 1024, 0xFF);
+    flash
+}
+
 impl ErrorType for SharedMock {
     type Error = FlashFault;
 }
@@ -98,6 +157,10 @@ impl ReadNorFlash for SharedMock {
     const READ_SIZE: usize = 1;
     async fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result2<()> {
         if self.fail_reads.get() {
+            return Err(FlashFault);
+        }
+        if self.reads_faulted(offset, bytes.len()) {
+            self.refused_at.set(self.refused_at.get().or(Some(offset)));
             return Err(FlashFault);
         }
         let src = self.bytes.borrow();
@@ -131,6 +194,16 @@ impl NorFlash for SharedMock {
     }
 
     async fn write(&mut self, offset: u32, data: &[u8]) -> Result2<()> {
+        let program = self.programs.borrow().len();
+        self.programs.borrow_mut().push(offset);
+        if let Some(left) = self.fail_write_after.get() {
+            if left == 0 {
+                self.fail_write_after.set(None);
+                self.refused_program.set(Some(program));
+                return Err(FlashFault);
+            }
+            self.fail_write_after.set(Some(left - 1));
+        }
         if !(offset as usize).is_multiple_of(WORD) || !data.len().is_multiple_of(WORD) {
             return Err(FlashFault);
         }
@@ -147,6 +220,15 @@ impl NorFlash for SharedMock {
         Ok(())
     }
 }
+
+#[path = "compact_cleanup_tests.rs"]
+mod compact_cleanup;
+
+#[path = "nor_fault_tests.rs"]
+mod nor_faults;
+
+#[path = "staged_map_tests.rs"]
+mod staged_map;
 
 impl MultiwriteNorFlash for SharedMock {}
 
@@ -202,24 +284,24 @@ fn keys(store: &mut TestStore) -> (Vec<u16>, bool) {
 
 /// A main-partition FID (a FIDO credential slot) and a counter-routed one.
 const CRED: u16 = 0xCF00;
-const CTR: u16 = 0xC000;
+const CTR: u16 = rsk_fs::counter::EF_COUNTER.get();
 
 // --- the routing table -----------------------------------------------------
 
 #[test]
-fn only_the_four_hot_counters_leave_the_main_partition() {
-    // The split is this crate's whole reason to exist, and the table is a copy of
-    // four other crates' FIDs: `EF_COUNTER` / `EF_CRED_CTR` (rsk-fido 0xC000 /
-    // 0xC001), OpenPGP's signature counter (0x0093) and the vendor test counter
-    // (0xCC01). A missing entry is invisible — the value still stores, it just
-    // stores in the pages holding the credentials. The `power_cut` target's
-    // hand-written mirror was missing 0xC001, rewritten on every getAssertion.
-    for fid in [0xC000, 0xC001, 0x0093, 0xCC01] {
+fn only_the_hot_counters_leave_the_main_partition() {
+    // The split is this crate's whole reason to exist. A missing entry is invisible
+    // — the value still stores, it just stores in the pages holding the credentials.
+    let counters = rsk_fs::counter::COUNTER_FIDS.map(|c| c.get());
+    for fid in counters {
         assert!(is_counter_fid(fid), "{fid:#06x} must be a counter");
     }
     // Their neighbours must NOT be: an off-by-one entry would quietly route a
     // credential into the churn partition, or a counter into the credential pages.
-    for fid in [0xBFFF, 0xC002, 0x0092, 0x0094, 0xCC00, 0xCC02, CRED] {
+    let neighbours = counters
+        .iter()
+        .flat_map(|&f| [f.wrapping_sub(1), f.wrapping_add(1)]);
+    for fid in neighbours.filter(|f| !counters.contains(f)).chain([CRED]) {
         assert!(!is_counter_fid(fid), "{fid:#06x} must stay in main");
     }
     assert!(
@@ -369,6 +451,58 @@ fn a_faulted_walk_reports_itself_incomplete() {
     assert!(!complete);
 }
 
+/// The one page the walk below cannot read: page 5 of the eight-page main ring,
+/// which the fixture leaves closed, holding live items, and reached by a
+/// page-state probe rather than by the first-page search that precedes the walk.
+const FAULTED_PAGE: u32 = MAIN.start + 5 * SECTOR as u32;
+
+#[test]
+fn a_walk_over_one_unreadable_page_reports_itself_incomplete() {
+    // The shape the unconditional fault above cannot pose, and the one that tells
+    // this fork from upstream 8.0.0: upstream's page-advance loop swallowed a
+    // page-state `Err` (`_ => continue`), so a SKIPPED page still reached the
+    // `None` terminator and the walk called itself complete (patch item 2).
+    let flash = SharedMock::new();
+    let mut store = mount(&flash);
+    // Three 1 KiB values fit in a page, so 28 of them over six slots outgrow the
+    // eight-page ring: the head wraps and reclaims, which is what leaves the
+    // frontier on a low page with live items on the higher ones.
+    for i in 0..28u16 {
+        store.write(CRED + i % 6, &vec![i as u8; 1024]).unwrap();
+    }
+    drop(store);
+
+    // The caches are RAM, so the walk `Fs::scan` runs at boot meets a cold mount —
+    // which is what leaves the faulted page's state to be read from flash rather
+    // than answered from the cache.
+    let mut store = mount(&flash);
+    let (whole, complete) = keys(&mut store);
+    assert!(complete, "precondition: an unfaulted walk finishes");
+    drop(store);
+
+    let mut store = mount(&flash);
+    flash.fail_reads_on_page(FAULTED_PAGE);
+    let (truncated, complete) = keys(&mut store);
+
+    assert_eq!(
+        flash.refused_at(),
+        Some(FAULTED_PAGE),
+        "the walk must die on the faulted page's STATE probe, at the page's own \
+         address; a fault first met inside the page's items aborts upstream too"
+    );
+    assert!(
+        !truncated.is_empty() && truncated.len() < whole.len(),
+        "the walk must be TRUNCATED, not refused outright: {} of {} items",
+        truncated.len(),
+        whole.len()
+    );
+    assert!(
+        !complete,
+        "a walk that skipped a page and answered complete is what makes \
+         `Fs::scan` fill `decided` and read every un-yielded FID as absent"
+    );
+}
+
 // --- the partition split ---------------------------------------------------
 
 #[test]
@@ -422,6 +556,29 @@ fn the_scrub_lap_destroys_a_superseded_secret() {
         "the superseded copy survived the lap"
     );
     assert_eq!(read_vec(&mut store, CRED).as_deref(), Some(NEW));
+}
+
+#[test]
+fn the_scrub_lap_destroys_a_deleted_secret() {
+    // The other arm of the same mechanism: `remove_item` rewrites the item header
+    // with a cleared CRC and leaves every payload byte where it was, which is why
+    // deleting a pre-OTP record after the lap owes a `request_rescrub` too.
+    const OLD: &[u8] = b"the-pre-otp-sealed-seed-0123456789";
+    let flash = SharedMock::new();
+    let mut store = mount(&flash);
+    store.write(CRED, OLD).unwrap();
+    store.remove(CRED).unwrap();
+    assert!(
+        flash.contains(MAIN, OLD),
+        "precondition: a delete is a tombstone, so the payload is still in flash"
+    );
+
+    store.compact().unwrap();
+    assert!(
+        !flash.contains(MAIN, OLD),
+        "the deleted copy survived the lap"
+    );
+    assert_eq!(read_vec(&mut store, CRED), None);
 }
 
 #[test]
@@ -557,5 +714,101 @@ fn remove_clears_a_fid_the_routing_no_longer_points_at() {
         keys(&mut store).0,
         Vec::<u16>::new(),
         "a record the walk keeps yielding after a delete is one no sweep can finish"
+    );
+}
+
+#[test]
+fn a_fault_in_one_partition_does_not_skip_the_other_walk() {
+    for (main_fault, counter_fault) in [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let flash = SharedMock::new();
+        let mut store = mount(&flash);
+        store.write(CRED, b"credential").unwrap();
+        store.write(CTR, b"counter").unwrap();
+        drop(store);
+        *flash.fail_reads_in.borrow_mut() = match (main_fault, counter_fault) {
+            (true, false) => Some(MAIN),
+            (false, true) => Some(COUNTER),
+            _ => None,
+        };
+        flash.fail_reads.set(main_fault && counter_fault);
+        let mut store = mount(&flash);
+        let (found, complete) = keys(&mut store);
+        let mut want = Vec::new();
+        if !main_fault {
+            want.push(CRED);
+        }
+        if !counter_fault {
+            want.push(CTR);
+        }
+        want.sort_unstable();
+        assert_eq!(
+            found, want,
+            "main fault {main_fault}, counter fault {counter_fault}"
+        );
+        assert_eq!(complete, !main_fault && !counter_fault);
+        flash.fail_reads.set(false);
+        *flash.fail_reads_in.borrow_mut() = None;
+        let mut recovered = mount(&flash);
+        assert_eq!(
+            read_vec(&mut recovered, CRED).as_deref(),
+            Some(&b"credential"[..])
+        );
+        assert_eq!(
+            read_vec(&mut recovered, CTR).as_deref(),
+            Some(&b"counter"[..])
+        );
+    }
+}
+
+#[test]
+fn a_failed_scrub_removes_its_filler_and_keeps_live_records() {
+    let mut failed_after_programming = false;
+    for budget in 0..32 {
+        let flash = SharedMock::new();
+        let mut store = mount(&flash);
+        store.write(CRED, b"credential").unwrap();
+        store.write(CTR, b"counter").unwrap();
+        let counter_before = flash.snapshot(COUNTER);
+        let written_before = flash.bytes_written();
+        flash.fail_write_after.set(Some(budget));
+        assert_eq!(
+            store.compact(),
+            Err(Error::MemoryFatal),
+            "write budget {budget}"
+        );
+        assert_eq!(
+            flash.fail_write_after.get(),
+            None,
+            "the program fault did not fire"
+        );
+        failed_after_programming |= flash.bytes_written() > written_before;
+        assert_eq!(flash.snapshot(COUNTER), counter_before);
+        let mut rebooted = mount(&flash);
+        assert_eq!(
+            read_vec(&mut rebooted, CRED).as_deref(),
+            Some(&b"credential"[..])
+        );
+        assert_eq!(
+            read_vec(&mut rebooted, CTR).as_deref(),
+            Some(&b"counter"[..])
+        );
+        assert_eq!(
+            read_vec(&mut rebooted, SCRUB_FILLER_FID),
+            None,
+            "write budget {budget}: the failed lap left a live filler"
+        );
+        let (found, complete) = keys(&mut rebooted);
+        assert!(complete);
+        assert!(!found.contains(&SCRUB_FILLER_FID));
+        rebooted.compact().unwrap();
+        assert_eq!(
+            read_vec(&mut rebooted, CRED).as_deref(),
+            Some(&b"credential"[..])
+        );
+    }
+    assert!(
+        failed_after_programming,
+        "no fault interrupted an already programming lap"
     );
 }

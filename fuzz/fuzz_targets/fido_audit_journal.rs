@@ -43,6 +43,7 @@ fuzz_target!(|data: &[u8]| {
         serial_hash: &[0xAB; 32],
         serial_id: &[1, 2, 3, 4, 5, 6, 7, 8],
         otp_key: None,
+        latched: false,
     };
     let mut fs = Fs::new(RamStorage::new());
     fs.scan();
@@ -66,7 +67,9 @@ fuzz_target!(|data: &[u8]| {
 
     // The fail-closed oracle: a window wider than the ring MUST clamp to genesis.
     let raw_window = seq_next.wrapping_sub(start);
-    let (_, m) = chain_head(&dev, &mut fs);
+    // `RamStorage` never faults, so the fallible head always answers here; the
+    // `expect` is the oracle for that, not a swallowed error.
+    let (_, m) = chain_head(&dev, &mut fs).expect("a RAM medium serves every probe");
     if raw_window > AUDIT_RING_SLOTS {
         assert_eq!((m.start, m.seq_next), (0, 0));
     } else {

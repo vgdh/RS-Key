@@ -71,18 +71,29 @@ firmware:
 | Limit | Value |
 |---|---|
 | Curve | P-256 only |
-| Chain size | ≤ 2048 bytes total |
+| Chain size | ≤ 2132 bytes total |
 | Certs in chain | ≤ 4 |
 
+**Give each device its own key.** The key is sealed like the master seed, so an
+attack that reads a device's OTP ([threat model](../threat-model.md)) opens it,
+and a key the whole fleet shares would then attest any authenticator as one of
+yours. Issue every device its own leaf under your CA.
+
 `status` is ungated and prints whether a chain is installed plus the
-SHA-256 of the packed chain (so you can confirm a fleet is on the right CA
-without moving any secret):
+SHA-256 of the packed chain (so you can confirm a device carries the chain you
+issued it, without moving any secret):
 
 ```sh
 $ rsk fido attestation status
 org attestation : installed
 chain hash      : 9f2c…
 ```
+
+A chain the device cannot read back whole has no hash to show. `status` then
+says the chain is missing, unreadable or over the cap. Enterprise registrations
+fall back to the device certificate
+([below](#what-changes-once-a-chain-is-installed)), or fail while the chain
+cannot be read. Re-import the key and chain, or clear the key, to repair it.
 
 To roll back to the factory self-signed cert:
 
@@ -92,10 +103,13 @@ rsk fido attestation clear [--pin …]
 
 ## What changes once a chain is installed
 
-- **makeCredential with `enterpriseAttestation` 1 or 2** (sent by managed
-  platforms) returns a full attestation: signature by the org key, `x5c` = your
-  chain (leaf first), and the `ep` response flag (`true`). With an org key
-  installed, **both** EA levels emit the org attestation.
+- **makeCredential with `enterpriseAttestation` 2** (platform-managed, sent by
+  managed platforms) returns a full attestation: signature by the org key, `x5c` =
+  your chain (leaf first), and the `ep` response flag (`true`). **Level 1**
+  (vendor-facilitated) does the same, but only for a relying party on the device's
+  [enterprise RP list](#who-gets-vendor-facilitated-type-1-ea) — which is empty
+  until you write it, so a level-1 request from an unlisted RP gets the ordinary
+  per-device attestation and no `ep`.
 - **U2F / CTAP1 registration** attests with the chain's **leaf** instead of the
   self-signed device cert (classic batch attestation: a U2F response carries
   exactly one certificate, so only the leaf travels).
@@ -103,6 +117,24 @@ rsk fido attestation clear [--pin …]
   device's own certificate, no org chain. EA fires only when the platform sets
   the `enterpriseAttestation` request field *and* `enableEnterpriseAttestation`
   is on (below).
+
+The chain has to read back whole to be used for enterprise attestation. A build
+before 0.4.11 could store one past the cap above, and it now reads back cut. An
+EA request over such a chain gets the per-device basic attestation and no `ep`
+flag, since the org attestation is the one the device cannot give. Re-import the
+chain within the cap to restore it. Up to bcdDevice `0x0A69` that registration
+failed with `CTAP1_ERR_OTHER`.
+
+The org key itself is held to the same rule. One that is stored but will not open
+on this device (sealed on another) gives the same per-device attestation and no
+`ep`. A key the flash could not read fails the registration with
+`CTAP1_ERR_OTHER` for the host to retry, as an unreadable chain does. Up to
+bcdDevice `0x0A78` both got the per-device attestation *with* `ep`, as if no org
+key were installed. U2F registration holds its batch attestation to the same
+rule: an unreadable org key answers `6581` (`MEMORY_FAILURE`, what an unreadable
+signature counter answers there) for the host to retry, and one that will not
+open gives the device certificate. Up to bcdDevice `0x0A87` an unreadable key
+gave the device certificate too, a registration attested by the wrong key for good.
 
 ### Without an org chain (the default)
 
@@ -112,8 +144,9 @@ spec:
 | EA level | Without org key | With org key |
 |---|---|---|
 | (absent / 0) | basic, device cert | basic, device cert |
-| 1 — vendor-facilitated | basic, device cert | full org attestation |
-| 2 — platform-managed | basic, device cert, no `ep` flag | full org attestation |
+| 1 — vendor-facilitated, RP **listed** | basic, device cert, `ep` flag | full org attestation |
+| 1 — vendor-facilitated, RP **not listed** | basic, device cert, no `ep` flag | basic, device cert, no `ep` flag |
+| 2 — platform-managed | basic, device cert, `ep` flag | full org attestation |
 
 Without an org key every level answers with the same per-device basic
 attestation; what an EA request adds is the org chain and the `ep` response
@@ -143,6 +176,39 @@ PY
 `enableEnterpriseAttestation` **persists across power cycles**. It is
 written to flash (`EF_EA_ENABLED`), as CTAP 2.1 specifies. It is cleared only by
 `authenticatorReset` (see below).
+
+## Who gets vendor-facilitated (type 1) EA
+
+Level 2 applies to **every** relying party the moment EA is enabled. Level 1 is
+narrower by design: the spec leaves it to the vendor to say which RPs qualify, so
+RS-Key keeps a **list of relying parties on the device** and honors a level-1
+request only for one of them. The list holds up to **8** entries, is stored as
+`sha256(rpId)` (`EF_EA_RPIDS`), and is **empty on a device that has never been
+told otherwise** — including one upgraded from an older firmware. Until you write
+it, level 1 qualifies nobody, which is exactly how RS-Key behaved before the list
+existed.
+
+```sh
+rsk fido attestation set-rpids sso.corp.example vpn.corp.example
+rsk fido attestation set-rpids --clear
+```
+
+Each write **replaces** the whole list — there is no add or remove, and no read
+path: the device never hands the list back, so keep your own copy of what you
+sent. More than 8 ids is refused outright (`CTAP2_ERR_KEY_STORE_FULL`) and the
+previous list stays in place; nothing is ever silently truncated. The ids travel
+as text and are hashed on the device, so the stored form cannot disagree with
+what makeCredential compares against.
+
+Authorization is the same as `enableEnterpriseAttestation`: an `acfg`
+pinUvAuthToken, i.e. a FIDO PIN, and no touch. The list alone grants nothing —
+with EA disabled, every level-1 request is still rejected outright — so the touch
+that guards the seed would buy nothing here. Each write lands in the
+[audit journal](audit.md) as `CFG_EA_RPIDS`, with the new entry count as its aux.
+
+Under the hood it is `authenticatorConfig` (`0x0D`) subCommand `vendorPrototype`
+(`0xFF`), vendorCommandId `0x0e6841934e719be7`, rpIds at subCommandParams key 4 —
+specified in [protocol.md](../protocol.md) for third-party tools.
 
 ## Transport and gating
 
@@ -184,10 +250,12 @@ across that line:
 | `EF_ATT_KEY` (org key) | **yes**: org-provisioned device identity, not user data |
 | `EF_ATT_CHAIN` (chain) | **yes** |
 | `EF_EA_ENABLED` (the enable flag) | **no**: wiped with PIN, credentials, counter |
+| `EF_EA_RPIDS` (the type-1 RP list) | **no**: wiped with the flag it serves |
 
-So a factory reset leaves the org attestation installed but **switches EA off**:
-the managed platform must re-issue `enableEnterpriseAttestation` before EA
-fires again. The reset itself is recorded in the audit journal. Removing the key
+So a factory reset leaves the org attestation installed but **switches EA off**
+and forgets who qualified for level 1: the managed platform must re-issue
+`enableEnterpriseAttestation`, and an administrator must re-send the RP list,
+before level-1 EA fires again. The reset itself is recorded in the audit journal. Removing the key
 and chain is the explicit, gated `attestation clear`. Nothing else clears them.
 
 ## Privacy note
@@ -203,7 +271,7 @@ on explicit EA requests.
 
 - `attestation key must be P-256 (got …)`: the `--key` PEM is the wrong curve.
   RS-Key attests with ECDSA P-256 only. Re-issue the org key on secp256r1.
-- `chain too large (… B, max 2048)`: trim the bundle. You rarely need the root
+- `chain too large (… B, max 2132)`: trim the bundle. You rarely need the root
   CA in `x5c`; leaf + one intermediate is usually enough, and the leaf alone is
   all U2F can carry.
 - `device requires a PIN — pass --pin` (status `0x36`): import/clear are gated;

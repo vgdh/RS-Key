@@ -20,7 +20,10 @@ use rsk_fs::{Fs, Storage};
 // The LED config-block FID (sticky, outside both reset scopes) is single-sourced
 // in `rsk_led` so the FIDO CONFIG_WRITE/READ LED target agrees on it.
 use rsk_led::{CONF_LEN, EF_LED_CONF};
-pub use rsk_sdk::Confirm;
+// The presence check gating reboot-to-BOOTSEL, the counter write and the LED
+// write is `rsk-sdk`'s seam — the same source rescue uses, deliberately: this
+// applet is on *both* CCID and CTAPHID, so an ungated twin is a cross-AID bypass.
+pub use rsk_sdk::{AlwaysConfirm, Confirm, Presence, UserPresence};
 use rsk_sdk::{Apdu, Applet, ResBuf, Sw};
 
 #[cfg(test)]
@@ -31,7 +34,7 @@ mod tests;
 pub const VENDOR_AID: &[u8] = &[0xF0, 0x00, 0x00, 0x00, 0x01];
 
 /// Dynamic file holding the counter; `Fs::scan` rediscovers it after a reboot.
-pub const COUNTER_FID: u16 = 0xCC01;
+pub use rsk_fs::counter::COUNTER_FID;
 /// SET LED P2 bit that turns blinking off (solid color); the low 3 bits are the
 /// color and bits 5:4 select which status is being configured.
 const P2_STEADY: u8 = 0x08;
@@ -51,34 +54,11 @@ const INS_CORE1_STATS: u8 = 0x12;
 const INS_KEYGEN_BENCH: u8 = 0x13;
 // LATENCY MICROBENCH (measurement builds only): times one EC / KDF hot path.
 const INS_BENCH: u8 = 0x14;
+// STACK RESIDUE (measurement builds only): counts a pattern in the dead stack the
+// sweep zeroes, or stops and restarts the sweep for a positive control.
+const INS_STACK_RESIDUE: u8 = 0x15;
 /// REBOOT. P1: 0 = warm reboot, 1 = secure reboot to BOOTSEL.
 const INS_REBOOT: u8 = 0x1F;
-
-/// Outcome of asking for a physical touch. Same shape as the sibling applets'.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Presence {
-    Confirmed,
-    Timeout,
-    Declined,
-}
-
-/// Physical user presence, gating reboot-to-BOOTSEL, the counter write, and —
-/// under `strict-config` — the LED write. The firmware backs this with the same
-/// source the rescue applet uses, deliberately: this applet is reachable over
-/// *both* CCID and CTAPHID, so an ungated twin here would be a cross-AID bypass.
-pub trait UserPresence {
-    fn request(&mut self, confirm: Confirm<'_>) -> Presence;
-}
-
-/// A [`UserPresence`] that confirms instantly — the no-button default and the
-/// host-test stand-in.
-pub struct AlwaysConfirm;
-
-impl UserPresence for AlwaysConfirm {
-    fn request(&mut self, _confirm: Confirm<'_>) -> Presence {
-        Presence::Confirmed
-    }
-}
 
 /// The hardware this applet reaches for, none of which a crate can have. Every
 /// method defaults to "this build has none", which the applet reports as
@@ -123,6 +103,12 @@ pub trait Platform {
 
     /// Latency harness (INS 0x14); likewise measurement-only.
     fn latency_bench(&mut self, _p1: u8, _p2: u8, _res: &mut ResBuf) -> Sw {
+        Sw::INS_NOT_SUPPORTED
+    }
+
+    /// Dead-stack residue probe (INS 0x15); it reads what the sweep would remove,
+    /// so it is measurement-only too.
+    fn stack_residue(&mut self, _p1: u8, _data: &[u8], _res: &mut ResBuf) -> Sw {
         Sw::INS_NOT_SUPPORTED
     }
 }
@@ -172,13 +158,18 @@ impl<S: Storage, P: Platform> Applet<Fs<S>> for VendorApplet<'_, P> {
                     return Sw::CONDITIONS_NOT_SATISFIED;
                 }
                 let next = read_counter(fs).wrapping_add(1);
-                if fs.put(COUNTER_FID, &next.to_be_bytes()).is_err() {
+                if fs.put_counter(COUNTER_FID, &next.to_be_bytes()).is_err() {
                     return Sw::MEMORY_FAILURE;
                 }
                 res.extend(&next.to_be_bytes());
                 Sw::OK
             }
             INS_SET_LED => {
+                // The configuration lock covers the LED record, and no code opens it
+                // here: refused before any touch and before the live block moves.
+                if let Err(e) = rsk_devconf::ensure_unlocked(fs) {
+                    return e.sw();
+                }
                 // On a build without the trusted display the LED is the only signal
                 // that the key is waiting for a touch, so a host that can rewrite it
                 // can make "awaiting consent" look identical to idle. `strict-config`
@@ -229,6 +220,7 @@ impl<S: Storage, P: Platform> Applet<Fs<S>> for VendorApplet<'_, P> {
             },
             INS_KEYGEN_BENCH => self.platform.keygen_bench(apdu.p1, apdu.data, res),
             INS_BENCH => self.platform.latency_bench(apdu.p1, apdu.p2, res),
+            INS_STACK_RESIDUE => self.platform.stack_residue(apdu.p1, apdu.data, res),
             INS_REBOOT => {
                 // Just record the request — the reset runs after this SW_OK
                 // reaches the host.
@@ -263,8 +255,42 @@ impl<S: Storage, P: Platform> Applet<Fs<S>> for VendorApplet<'_, P> {
 
 fn read_counter<S: Storage>(fs: &mut Fs<S>) -> u32 {
     let mut buf = [0u8; 4];
-    match fs.read(COUNTER_FID, &mut buf) {
+    match fs.read_counter(COUNTER_FID, &mut buf) {
         Some(n) if n >= 4 => u32::from_be_bytes(buf),
         _ => 0,
+    }
+}
+
+/// The boot-time `EF_LED_CONF` load, as a decision the host can run: `live` is the
+/// block the LED driver is showing right now (build defaults plus whatever the phy
+/// record already applied), and the returned length is how much of `buf` to apply.
+/// The firmware side is glue over its atomics; this is the part with an arm to get
+/// wrong, which is why it is here and not in `firmware/src/vendor.rs`.
+///
+/// A device that never customised its LEDs has no record, and the live block is
+/// persisted once so a host `CONFIG_READ` always has a full block to
+/// read-modify-write — it cannot know the build defaults. That seeding write is the
+/// reason this must NOT collapse a failed probe into the absence: doing so
+/// overwrote the owner's configuration with the build defaults, at boot and
+/// unauthenticated. `Err` applies nothing and stores nothing, which leaves both the
+/// record and the live block exactly as they were.
+///
+/// The two arms are reachable in different states, not different devices: a
+/// complete boot scan decides the whole FID space, so a legitimately absent record
+/// is answered without touching the backend and no fault can reach it — only a walk
+/// a read fault cut short leaves this probe live at all.
+pub fn load_or_seed_led_config<S: Storage>(
+    fs: &mut Fs<S>,
+    live: &[u8; CONF_LEN],
+    buf: &mut [u8; CONF_LEN],
+) -> rsk_sdk::error::Result<usize> {
+    match fs.try_read(EF_LED_CONF, buf)? {
+        // An over-length record from a later format: clamp before the caller slices.
+        Some(n) => Ok(n.min(CONF_LEN)),
+        None => {
+            buf.copy_from_slice(live);
+            fs.put(EF_LED_CONF, live)?;
+            Ok(CONF_LEN)
+        }
     }
 }

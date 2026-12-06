@@ -20,14 +20,17 @@ use minicbor::Encoder;
 use minicbor::encode::{Error, Write};
 
 use crate::consts::{
-    AAGUID, ALG_EDDSA, ALG_ES256, ALG_ES384, ALG_ES512, ALG_MLDSA44, ALG_MLDSA65,
-    CONFIG_AUT_DISABLE, CONFIG_AUT_ENABLE, CONFIG_PHY_LED_BRIGHTNESS, CONFIG_PHY_LED_GPIO,
-    CONFIG_PHY_OPTIONS, CONFIG_PHY_VIDPID, FIRMWARE_VERSION, LARGE_BLOB_EXT, MAX_CRED_ID_LENGTH,
+    AAGUID, ALG_EDDSA, ALG_ES256, ALG_ES384, ALG_ES512, ALG_MLDSA44, ALG_MLDSA65, ALG_MLDSA87,
+    ATT_FMT_PACKED, ENC_GETINFO_MEMBER_LEN, FIRMWARE_VERSION, LARGE_BLOB_EXT, MAX_CRED_ID_LENGTH,
     MAX_CREDBLOB_LENGTH, MAX_CREDENTIAL_COUNT_IN_LIST, MAX_LARGE_BLOB_SIZE, MAX_MIN_PIN_RPIDS,
-    MAX_MSG_SIZE,
+    MAX_MSG_SIZE, TRANSPORTS,
 };
 use crate::cose::cose_public_key;
 use crate::error::{CtapError, CtapResult};
+use crate::u2f::U2fGate;
+
+/// How many extensions getInfo names (0x02).
+const EXTENSIONS: u64 = 9 + if cfg!(feature = "preview-sign") { 1 } else { 0 };
 
 /// Encode the getInfo response map into `out`; returns the byte length.
 /// `pin_set` reflects whether a PIN is configured (`options.clientPin`);
@@ -51,10 +54,13 @@ pub fn get_info(
     pin_set: bool,
     min_pin_len: u8,
     force_change: bool,
+    pin_complexity: bool,
     ea_enabled: bool,
     always_uv: bool,
     builtin_uv: bool,
     remaining_rk: u16,
+    enc_identifier: Option<&[u8; ENC_GETINFO_MEMBER_LEN]>,
+    enc_cred_store_state: Option<&[u8; ENC_GETINFO_MEMBER_LEN]>,
     out: &mut [u8],
 ) -> CtapResult {
     let mut enc = Encoder::new(minicbor::encode::write::Cursor::new(out));
@@ -63,10 +69,13 @@ pub fn get_info(
         pin_set,
         min_pin_len,
         force_change,
+        pin_complexity,
         ea_enabled,
         always_uv,
         builtin_uv,
         remaining_rk,
+        enc_identifier,
+        enc_cred_store_state,
     )
     .map_err(|_| CtapError::Other)?;
     Ok(enc.writer().position())
@@ -78,15 +87,24 @@ fn write_info<W: Write>(
     pin_set: bool,
     min_pin_len: u8,
     force_change: bool,
+    pin_complexity: bool,
     ea_enabled: bool,
     always_uv: bool,
     builtin_uv: bool,
     remaining_rk: u16,
+    enc_identifier: Option<&[u8; ENC_GETINFO_MEMBER_LEN]>,
+    enc_cred_store_state: Option<&[u8; ENC_GETINFO_MEMBER_LEN]>,
 ) -> Result<(), Error<W::Error>> {
     // Keys are ascending uints → CTAP canonical order (1-byte keys 0x01..0x16
-    // first, then the 2-byte keys 0x1D, 0x1F). The `largeblob-ext` build drops
-    // 0x0B with the command it describes.
-    enc.map(20 + u64::from(!LARGE_BLOB_EXT))?;
+    // first, then the 2-byte keys 0x18, 0x19, 0x1A, 0x1B, 0x1D, 0x1E, 0x1F — 24 and up
+    // need the extra byte). Three members are conditional: `largeblob-ext` drops 0x0B
+    // with the command it describes, and 0x19 / 0x1E each need a persistent token to
+    // key them.
+    enc.map(
+        23 + u64::from(!LARGE_BLOB_EXT)
+            + u64::from(enc_identifier.is_some())
+            + u64::from(enc_cred_store_state.is_some()),
+    )?;
 
     // 0x01 versions — advertise the full backward-compatible superset up to
     // FIDO_2_3 (the implemented surface: credMgmt, largeBlobs, credProtect,
@@ -101,15 +119,10 @@ fn write_info<W: Write>(
     // CTAP 2.3 §6.4 spells it out — "MUST not be present in versions member". The
     // 2.2 surface is advertised through its option IDs and getInfo members instead.
     //
-    // U2F_V2 (CTAP1) drops off while alwaysUv is on: §7.2.4 disables the CTAP1/U2F
-    // interface (`process_u2f` refuses REGISTER/AUTHENTICATE), so getInfo must stop
-    // claiming it. The conformance run is alwaysUv-off, so the list stays all five.
-    // The same clause carves out the one case where it survives — "unless the
-    // CTAP1/U2F authenticator is protected by a built-in user verification method",
-    // i.e. a configured PIN pad, which `process_u2f` then runs on every REGISTER /
-    // AUTHENTICATE. Capability alone is not enough: with no PIN set there is nothing
-    // to verify against, so U2F goes away as on any screenless build.
-    let u2f = !always_uv || (builtin_uv && pin_set);
+    // U2F_V2 goes while alwaysUv has CTAP1/U2F off (§7.2.4), unless a pad with a PIN set
+    // protects it; `U2fGate::of` decides that for every U2F answer. The conformance run is
+    // alwaysUv-off, so there the list stays all five.
+    let u2f = U2fGate::of(always_uv, builtin_uv && pin_set) != U2fGate::Disabled;
     enc.u8(0x01)?.array(3 + u64::from(u2f))?;
     if u2f {
         enc.str("U2F_V2")?;
@@ -117,9 +130,10 @@ fn write_info<W: Write>(
     enc.str("FIDO_2_0")?.str("FIDO_2_1")?.str("FIDO_2_3")?;
 
     // 0x02 extensions — exactly one of the two large-blob designs (CTAP 2.3
-    // §12.4 forbids both), so the list length does not change either way.
+    // §12.4 forbids both), so the list length does not change either way; only a
+    // `preview-sign` build lengthens it, by previewSign.
     enc.u8(0x02)?
-        .array(7)?
+        .array(EXTENSIONS)?
         .str("credBlob")?
         .str("credProtect")?
         .str("hmac-secret")?
@@ -130,7 +144,11 @@ fn write_info<W: Write>(
         })?
         .str("minPinLength")?
         .str("hmac-secret-mc")?
-        .str("thirdPartyPayment")?;
+        .str("thirdPartyPayment")?
+        .str("uvm")?
+        .str("pinComplexityPolicy")?;
+    #[cfg(feature = "preview-sign")]
+    enc.str(crate::previewsign::NAME)?;
 
     // 0x03 aaguid
     enc.u8(0x03)?.bytes(&AAGUID)?;
@@ -192,10 +210,12 @@ fn write_info<W: Write>(
     // 0x08 maxCredentialIdLength
     enc.u8(0x08)?.u64(MAX_CRED_ID_LENGTH)?;
 
-    // 0x09 transports — the FIDO interface is reachable over USB-HID only. (The
-    // device also presents a PC/SC smartcard interface, but the FIDO applet is on
-    // HID, so the FIDO transport list is just "usb".)
-    enc.u8(0x09)?.array(1)?.str("usb")?;
+    // 0x09 transports — USB-HID and the device's own PC/SC interface. That second
+    // one was omitted on the reading that the FIDO applet lives on HID; it does not.
+    // Measured on this build: `SELECT A0000006472F0001` over PC/SC answers `U2F_V2`
+    // and `80 10 00 00 01 04` (NFCCTAP_MSG getInfo) returns the whole map.
+    enc.u8(0x09)?;
+    transports(enc)?;
 
     // 0x0A algorithms — ES256 (-7), ES384 (-35), ES512 (-36), then EdDSA (-8).
     // `advertise-pqc` prepends ML-DSA-44 (off by default: shipped Firefoxes reject
@@ -221,11 +241,13 @@ fn write_info<W: Write>(
     // the `fido-conformance` build.
     let pqc = cfg!(feature = "advertise-pqc");
     let eddsa = cfg!(not(feature = "fido-conformance"));
-    // Under `advertise-pqc` both ML-DSA sets are advertised, -65 (-49) before -44
-    // (-48) so a relying party that ranks by list order prefers the stronger set.
+    // Under `advertise-pqc` all three ML-DSA sets are advertised in descending
+    // security order — -87 (-50), -65 (-49), -44 (-48) — so a relying party that
+    // ranks by list order prefers the stronger set.
     enc.u8(0x0A)?
-        .array(3 + 2 * u64::from(pqc) + u64::from(eddsa))?;
+        .array(3 + 3 * u64::from(pqc) + u64::from(eddsa))?;
     if pqc {
+        cose_public_key(enc, ALG_MLDSA87)?;
         cose_public_key(enc, ALG_MLDSA65)?;
         cose_public_key(enc, ALG_MLDSA44)?;
     }
@@ -244,7 +266,7 @@ fn write_info<W: Write>(
         enc.u8(0x0B)?.u64(MAX_LARGE_BLOB_SIZE as u64)?;
     }
 
-    // 0x0C forceChangePin (EF_MINPINLEN[1]); enforced at token issuance (clientpin).
+    // 0x0C forceChangePin (EF_MINPINLEN[1] bit 0); enforced at token issuance (clientpin).
     enc.u8(0x0C)?.bool(force_change)?;
 
     // 0x0D minPINLength (EF_MINPINLEN[0], default MIN_PIN_LENGTH)
@@ -264,40 +286,58 @@ fn write_info<W: Write>(
     // slots (capacity minus the occupied EF_CRED slots), supplied by the caller.
     enc.u8(0x14)?.u16(remaining_rk)?;
 
-    // 0x15 vendorPrototypeConfigCommands — the vendorCommandIds `config.rs`
-    // dispatches under authenticatorConfig's vendorPrototype (0xFF): the soft-lock
-    // enable/disable pair and the four PicoForge phy writes.
-    //
-    // It is not optional here, and hiding it was a defect: §6.11.3 says the
-    // vendorPrototype subcommand "is only implemented if the
-    // vendorPrototypeConfigCommands member in the authenticatorGetInfo response is
-    // present", while §6.11.7 makes listing 0xFF in `authenticatorConfigCommands`
-    // (below) a MUST once it IS implemented. Advertising 0xFF without this member
-    // therefore claimed a subcommand that, by the spec's own definition, was not
-    // implemented — caught by an external CTAP 2.3 conformance runner. A YubiKey
-    // omits both together; this device implements the arm, so it publishes both.
-    // Not an obscurity loss: `docs/protocol.md` §9 already documents these ids for
-    // PicoForge, and §6.11.7 says vendors "MUST NOT count on obscurity of the
-    // vendorCommandId value as any sort of security".
-    enc.u8(0x15)?
-        .array(6)?
-        .u64(CONFIG_AUT_ENABLE)?
-        .u64(CONFIG_AUT_DISABLE)?
-        .u64(CONFIG_PHY_VIDPID)?
-        .u64(CONFIG_PHY_LED_BRIGHTNESS)?
-        .u64(CONFIG_PHY_LED_GPIO)?
-        .u64(CONFIG_PHY_OPTIONS)?;
+    // 0x15 vendorPrototypeConfigCommands: present, since §6.11.3 implements the 0xFF
+    // arm only with it, and EMPTY, as §6.4 allows — the ids are 64-bit and Yubico's
+    // Android SDK fails the whole getInfo on one (issue #111). docs/protocol.md lists them.
+    enc.u8(0x15)?.array(0)?;
 
-    // 0x16 attestationFormats — the attestation statement formats we emit. Only
-    // "packed": makeCredential always carries basic attestation with the device x5c,
-    // and an enterprise request swaps in the org chain. Keep in sync with the
-    // metadata statements.
-    enc.u8(0x16)?.array(1)?.str("packed")?;
+    // 0x16 attestationFormats — the formats we CHOOSE from. Only "packed": an
+    // `attestationFormatsPreference` of exactly ["none"] still yields an empty
+    // statement (CTAP 2.2), but "none" is the absence of one, and listing it would
+    // make us multi-format and subject to the lowest-index rule. Keep in sync with
+    // the metadata statements.
+    enc.u8(0x16)?.array(1)?.str(ATT_FMT_PACKED)?;
+
+    // 0x17 uvCountSinceLastPinEntry is deliberately ABSENT: it counts internal UV
+    // that was NOT a PIN entry, so a platform can force a PIN before the user forgets
+    // it — a biometric's problem. Built-in UV here IS the PIN (`builtin_uv` collects
+    // it on the pad and verifies EF_PIN on clientPIN's own counter), so no gap opens.
+
+    // 0x18 longTouchForReset — false: a reset takes the same touch every other
+    // presence check takes. CTAP 2.3 §6.4 cut the long-touch hold from 2.2's 10 s to
+    // 5 s, so implementing the gesture is a UX decision, not an unresolved duration.
+    enc.u8(0x18)?.bool(false)?;
+
+    // 0x19 encIdentifier — iv ‖ AES-128-CBC(HKDF(persistent pinUvAuthToken), device
+    // identifier), built in `seed::enc_identifier`. Absent until such a token exists:
+    // only its holder can decrypt, and that gate is the whole privacy story.
+    if let Some(id) = enc_identifier {
+        enc.u8(0x19)?.bytes(id)?;
+    }
+
+    // 0x1A transportsForReset — where authenticatorReset is accepted: an array of
+    // AuthenticatorTransport strings, not the bit field Yubico's page describes.
+    // Same list as 0x09, because a reset is reachable exactly where the applet is.
+    enc.u8(0x1A)?;
+    transports(enc)?;
+
+    // 0x1B pinComplexityPolicy — a PIN rule BEYOND minPINLength, which 0x0D already
+    // reports; a raised floor alone is length, not complexity. Its optional URL
+    // companion (0x1C) stays absent — a docs link that rots is worse than none.
+    enc.u8(0x1B)?.bool(pin_complexity)?;
 
     // 0x1D maxPINLength — max PIN length in Unicode code points. The PIN is padded
     // to 64 bytes on the wire, so the content is at most 63. A 2-byte CBOR key
     // (29 > 23), so it sorts after the 1-byte keys but before 0x1F → canonical.
     enc.u8(0x1D)?.u8(crate::clientpin::MAX_PIN_LENGTH as u8)?;
+
+    // 0x1E encCredStoreState — the 0x19 construction under its own label, over a tag
+    // that changes whenever the discoverable-credential set does. A platform holding
+    // the persistent token caches the plaintext and re-enumerates only when it moves;
+    // one without the token sees a value that differs on every call and says nothing.
+    if let Some(state) = enc_cred_store_state {
+        enc.u8(0x1E)?.bytes(state)?;
+    }
 
     // 0x1F authenticatorConfigCommands — the authenticatorConfig (0x0D) subcommands
     // we support: enableEnterpriseAttestation (0x01), toggleAlwaysUv (0x02),
@@ -308,15 +348,15 @@ fn write_info<W: Write>(
     // still canonical. Keep in sync with the metadata statement
     // (`authenticatorGetInfo.authenticatorConfigCommands`).
     //
-    // 0xFF is listed because §6.11.7 says it must be: "authenticatorConfigCommands
+    // 0xFF is listed because §6.11.3 says it must be: "authenticatorConfigCommands
     // MUST contain an array member with the value 0xFF if this subcommand is
     // supported", and `config.rs` implements it — it is the phy/soft-lock config arm
-    // `docs/protocol.md` §9 publishes for PicoForge. Omitting it told a platform the
+    // `docs/protocol.md` §11 publishes for PicoForge. Omitting it told a platform the
     // arm was absent while the wire spec documented it. Not an obscurity measure
-    // either way: §6.11.7 also says "Vendors MUST NOT count on obscurity of the
+    // either way: §6.11.3 also says "Vendors MUST NOT count on obscurity of the
     // vendorCommandId value as any sort of security", and the arm needs an `acfg`
-    // token regardless. Its companion 0x15 lists the ids themselves — §6.11.3 ties
-    // the two, so neither is advertised without the other.
+    // token regardless. Its companion 0x15 is present and empty — §6.11.3 ties the
+    // two, so neither is advertised without the other.
     enc.u8(0x1F)?
         .array(4)?
         .u8(0x01)?
@@ -324,6 +364,16 @@ fn write_info<W: Write>(
         .u8(0x03)?
         .u8(0xFF)?;
 
+    Ok(())
+}
+
+/// `transports` (0x09) and `transportsForReset` (0x1A) carry the same array; one
+/// writer so the two cannot drift apart.
+fn transports<W: Write>(enc: &mut Encoder<W>) -> Result<(), Error<W::Error>> {
+    enc.array(TRANSPORTS.len() as u64)?;
+    for t in TRANSPORTS {
+        enc.str(t)?;
+    }
     Ok(())
 }
 

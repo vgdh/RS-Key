@@ -9,15 +9,13 @@ use super::*;
 /// The on-screen presence backend — what the firmware's `presence::Presence`
 /// alias names on the `display` build. Holds the shared [`Ui`]; renders a
 /// trusted Approve/Deny prompt and block-waits a tap.
-pub struct TouchPresence<'a, P, T, H, S, R>
+pub struct TouchPresence<'a, P, T, H>
 where
-    P: DrawTarget<Color = Rgb565>,
+    P: rsk_ui::scene::FrameTarget,
     T: TouchPad,
     H: Hooks,
-    S: rsk_fs::Storage,
-    R: rsk_device::Rng,
 {
-    ui: &'a RefCell<Ui<'a, P, T, H, S, R>>,
+    ui: &'a RefCell<Ui<'a, P, T, H>>,
 }
 
 /// Outcome of a confirm wait. Unlike the BOOTSEL button, the screen has a real
@@ -29,22 +27,17 @@ enum Outcome {
     Cancelled,
 }
 
-impl<'a, P, T, H, S, R> Ui<'a, P, T, H, S, R>
+impl<'a, P, T, H> Ui<'a, P, T, H>
 where
-    P: DrawTarget<Color = Rgb565>,
+    P: rsk_ui::scene::FrameTarget,
     T: TouchPad,
     H: Hooks,
-    S: rsk_fs::Storage,
-    R: rsk_device::Rng,
 {
-    /// Common entry for a touch ceremony: switch the LED to the touch indicator,
-    /// drop any stale cancel left from an earlier wait, and arm the up-pending flag
-    /// so the CTAPHID keepalive reports `UPNEEDED`. Returns the LED status
-    /// [`Ui::ceremony_end`] restores.
+    /// Arm the presence indicator while retaining this request's cancellation.
+    /// The dispatch boundary already cleared older requests; exit restores the LED.
     fn ceremony_begin(&mut self) -> u8 {
         let saved = self.hooks.led_status();
         self.hooks.set_led_status(rsk_led::STATUS_TOUCH);
-        self.hooks.set_cancel_requested(false);
         self.hooks.set_up_pending(true);
         saved
     }
@@ -65,15 +58,13 @@ where
     }
 }
 
-impl<'a, P, T, H, S, R> TouchPresence<'a, P, T, H, S, R>
+impl<'a, P, T, H> TouchPresence<'a, P, T, H>
 where
-    P: DrawTarget<Color = Rgb565>,
+    P: rsk_ui::scene::FrameTarget,
     T: TouchPad,
     H: Hooks,
-    S: rsk_fs::Storage,
-    R: rsk_device::Rng,
 {
-    pub fn new(ui: &'a RefCell<Ui<'a, P, T, H, S, R>>) -> Self {
+    pub fn new(ui: &'a RefCell<Ui<'a, P, T, H>>) -> Self {
         Self { ui }
     }
 
@@ -88,6 +79,8 @@ where
     /// the up-pending flag so the CTAPHID keepalive reports `UPNEEDED`, and polls
     /// the cancel flag each iteration — the same cross-executor contract the
     /// BOOTSEL wait honours through `rsk_device::presence::Arbiter`.
+    /// Refines `RSKeyTrustedDisplay!ConfirmNamesTheOperation` — SEC-DISP-001.
+    /// Refines `RSKeyTrustedDisplay!StaleTouchApprovesNothing` — SEC-DISP-002.
     fn confirm_wait(&mut self, confirm: Confirm<'_>) -> Outcome {
         let saved = self.ui.borrow_mut().ceremony_begin();
 
@@ -102,7 +95,7 @@ where
             // trusted prompt is actually visible, and count it as activity.
             u.wake();
             note_activity();
-            let _ = rsk_ui::render(&mut u.panel, &Screen::Confirm(prompt));
+            let _ = rsk_ui::render(&mut u.frame(), &Screen::Confirm(prompt));
             u.shown = None; // force the status loop to repaint once we release it
             // Debounce: the CST328 reports a level, not an edge, so a finger still
             // down from a previous ceremony would start filling this hold on the
@@ -117,6 +110,9 @@ where
             let mut hold_start: Option<Instant> = None;
             let mut last_num: u16 = 0;
             loop {
+                if u.hooks.cancel_requested() {
+                    break Outcome::Cancelled;
+                }
                 // The power button sleeps (and auto-locks) from a host confirm prompt too;
                 // aborting the ceremony (→ Cancelled) is the safe outcome, like a decline —
                 // no signature is ever produced without the deliberate on-screen hold.
@@ -128,14 +124,18 @@ where
                     Some(Button::Allow) => {
                         let held = hold_start.get_or_insert_with(Instant::now).elapsed();
                         let num = held.as_millis().min(HOLD_MS) as u16;
-                        let _ = rsk_ui::render_hold_fill(
-                            &mut u.panel,
-                            ALLOW_RECT,
-                            "Hold to approve",
-                            last_num,
-                            num,
-                            HOLD_MS as u16,
-                            rsk_ui::theme::APPROVE,
+                        assert!(
+                            rsk_ui::render_hold_fill(
+                                &mut u.panel,
+                                ALLOW_RECT,
+                                "Hold to approve",
+                                last_num,
+                                num,
+                                HOLD_MS as u16,
+                                rsk_ui::theme::APPROVE,
+                            )
+                            .is_ok(),
+                            "direct display presentation failed"
                         );
                         last_num = num;
                         if held >= Duration::from_millis(HOLD_MS) {
@@ -145,11 +145,15 @@ where
                     // Finger lifted or slid off the buttons: reset a building hold.
                     None => {
                         if hold_start.take().is_some() {
-                            let _ = rsk_ui::render_hold_button(
-                                &mut u.panel,
-                                ALLOW_RECT,
-                                "Hold to approve",
-                                rsk_ui::theme::APPROVE,
+                            assert!(
+                                rsk_ui::render_hold_button(
+                                    &mut u.panel,
+                                    ALLOW_RECT,
+                                    "Hold to approve",
+                                    rsk_ui::theme::APPROVE,
+                                )
+                                .is_ok(),
+                                "direct display presentation failed"
                             );
                             last_num = 0;
                         }
@@ -182,13 +186,16 @@ where
             let mut u = self.ui.borrow_mut();
             u.wake();
             note_activity();
-            let _ = rsk_ui::render_add_passkey(&mut u.panel, &rp, &account);
+            let _ = rsk_ui::render_add_passkey(&mut u.frame(), &rp, &account);
             u.shown = None;
             // Save is a single tap and this loop polls before any delay, so without
             // a release wait a finger already down approves the card in the same
             // frame it is painted — too fast to read. See confirm_wait above.
             u.touch.wait_release_ceremony(start, timeout);
             loop {
+                if u.hooks.cancel_requested() {
+                    break Outcome::Cancelled;
+                }
                 // Save is a single tap, so the deadline must be tested BEFORE the read:
                 // an expired ceremony that still sees a finger on ALLOW_RECT would read
                 // the leftover press as a fresh approval (`confirm_wait`'s hold can't).
@@ -218,13 +225,14 @@ where
     /// Collect a PIN on the on-screen pad for the host built-in-UV path (clientPIN 0x06).
     /// The pad loop lives on [`Ui`] (which owns the panel + touch); borrow the shared
     /// `Ui` and run it there, so the host path and a display-initiated gate
-    /// ([`Ui::run_delete`]) share one implementation.
-    fn collect_pin_impl(&mut self, min_len: usize, out: &mut [u8]) -> rsk_fido::PinEntry {
+    /// ([`Local::run_delete`]) share one implementation.
+    fn collect_pin_impl(&mut self, min_len: usize, out: &mut [u8]) -> rsk_sdk::PinEntry {
         // No up-front "N tries remaining" caption here, unlike the local unlock gate: the
-        // worker already holds the shared `fs` RefCell borrowed across this CTAP call
-        // (clientPIN 0x06 → get_uv_token), so re-reading the counter would double-borrow
-        // and panic. The placeholder dots (sized from `min_len`) still show; the host
-        // already exposes the retry count via getPINRetries / getUVRetries.
+        // worker holds `fs` *and* `rng` (and `presence`, and `fido_state`) borrowed across
+        // this CTAP call (clientPIN 0x06 → get_uv_token), so reading either from anything
+        // this reaches is a panic on the trusted display — #107 was the scrambled pad
+        // drawing its order from `rng`. The placeholder dots (sized from `min_len`) still
+        // show; the host already exposes the retry count via getPINRetries / getUVRetries.
         let expected = min_len.min(u8::MAX as usize) as u8;
         // The host built-in-UV PIN is the FIDO clientPIN — name it, so the user knows it
         // isn't the device-unlock or PIV PIN (the reported confusion behind a reset).
@@ -244,14 +252,16 @@ where
     /// The host is waiting on this exact PIN (its `PC_to_RDR_Secure` is in flight,
     /// the CCID transport streaming time-extensions), so it blocks to the presence
     /// timeout (`yield_to_host = false`), exactly like the FIDO built-in-UV path. The
-    /// worker holds `fs` borrowed across this call, so this — like `collect_pin_impl`
-    /// — must never read `fs` (it touches only the panel's `Ui` RefCell).
+    /// worker holds `fs`, `rng`, `presence` and `fido_state` borrowed across this call,
+    /// so this — like `collect_pin_impl` — must never read any of them. The `Ui` it holds
+    /// keeps none of them but a [`crate::PinBit`] try-borrow of the store, which cannot
+    /// wait: the `rng` half of that is #107.
     pub fn collect_pin_titled(
         &mut self,
         title: &'static str,
         min_len: usize,
         out: &mut [u8],
-    ) -> rsk_fido::PinEntry {
+    ) -> rsk_sdk::PinEntry {
         let expected = min_len.min(u8::MAX as usize) as u8;
         self.ui
             .borrow_mut()
@@ -259,38 +269,49 @@ where
     }
 }
 
-impl<'a, P, T, H, S, R> rsk_fido::UserPresence for TouchPresence<'a, P, T, H, S, R>
+impl<'a, P, T, H> rsk_sdk::UserPresence for TouchPresence<'a, P, T, H>
 where
-    P: DrawTarget<Color = Rgb565>,
+    P: rsk_ui::scene::FrameTarget,
     T: TouchPad,
     H: Hooks,
-    S: rsk_fs::Storage,
-    R: rsk_device::Rng,
 {
-    fn request(&mut self, confirm: rsk_fido::Confirm<'_>) -> rsk_fido::Presence {
+    /// A smartcard touch policy: the trusted Approve/Deny prompt and nothing
+    /// else. No closing "Approved" card — OpenPGP/PIV call this once per
+    /// signature, so the pop would be both wrong-worded and a latency
+    /// regression. These applets are reached over CCID, which carries no
+    /// `CTAPHID_CANCEL`, so a cancel is a non-confirmation like a timeout.
+    fn request(&mut self, confirm: rsk_sdk::Confirm<'_>) -> rsk_sdk::Presence {
+        match self.confirm_wait(confirm) {
+            Outcome::Confirmed => rsk_sdk::Presence::Confirmed,
+            Outcome::Declined => rsk_sdk::Presence::Declined,
+            Outcome::Timeout | Outcome::Cancelled => rsk_sdk::Presence::Timeout,
+        }
+    }
+
+    fn request_ceremony(&mut self, confirm: rsk_sdk::Confirm<'_>) -> rsk_sdk::Presence {
         // The design's incoming ceremony, picked by the request kind:
         //  - Register (makeCredential) → "Save new passkey?" card (Cancel/Save tap)
         //  - Generic (sign-in / selection / probe) → the trusted Approve/Hold prompt
         let outcome = match confirm.kind {
-            rsk_fido::ConfirmKind::Register => self.run_add_passkey(confirm),
-            rsk_fido::ConfirmKind::Generic => self.confirm_wait(confirm),
+            rsk_sdk::ConfirmKind::Register => self.run_add_passkey(confirm),
+            rsk_sdk::ConfirmKind::Generic => self.confirm_wait(confirm),
         };
         match outcome {
             Outcome::Confirmed => {
-                // A granted WebAuthn approval gets the design's brief "Approved" pop.
-                // Scoped to the FIDO ceremony path (one request per make/getAssertion),
-                // NOT the shared `confirm_wait`: OpenPGP/PIV touch policies call request()
-                // once per signature, so flashing this — and paying its ~0.4 s — on every
-                // PGP/PIV op would be both wrong-worded and a latency regression. The
-                // ceremony borrow is already released, so this re-borrow is safe.
+                // A granted host ceremony gets the design's brief "Approved" pop.
+                // Scoped to the ceremony ask — one per make/getAssertion, or per
+                // pinpad gate — NOT the shared `confirm_wait`: OpenPGP/PIV touch
+                // policies come in through `request` once per signature, and paying
+                // this ~0.4 s there would be a latency regression. The ceremony
+                // borrow is already released, so this re-borrow is safe.
                 self.ui
                     .borrow_mut()
                     .show_success(SuccessKind::Approved, Some(150));
-                rsk_fido::Presence::Confirmed
+                rsk_sdk::Presence::Confirmed
             }
-            Outcome::Declined => rsk_fido::Presence::Declined,
-            Outcome::Timeout => rsk_fido::Presence::Timeout,
-            Outcome::Cancelled => rsk_fido::Presence::Cancelled,
+            Outcome::Declined => rsk_sdk::Presence::Declined,
+            Outcome::Timeout => rsk_sdk::Presence::Timeout,
+            Outcome::Cancelled => rsk_sdk::Presence::Cancelled,
         }
     }
 
@@ -306,11 +327,11 @@ where
         true
     }
 
-    fn collect_pin(&mut self, min_len: usize, out: &mut [u8]) -> rsk_fido::PinEntry {
+    fn collect_pin(&mut self, min_len: usize, out: &mut [u8]) -> rsk_sdk::PinEntry {
         self.collect_pin_impl(min_len, out)
     }
 
-    fn collect_device_pin(&mut self, min_len: usize, out: &mut [u8]) -> rsk_fido::PinEntry {
+    fn collect_device_pin(&mut self, min_len: usize, out: &mut [u8]) -> rsk_sdk::PinEntry {
         // Name the *device* PIN, not the clientPIN: this pad stands in for the vendor
         // gate on a device whose only PIN is the one onboarding set, and a mislabelled
         // pad is the reported cause of the PIN confusion behind a factory reset. Blocks
@@ -325,109 +346,6 @@ where
             out,
             false,
         )
-    }
-}
-
-impl<'a, P, T, H, S, R> rsk_openpgp::UserPresence for TouchPresence<'a, P, T, H, S, R>
-where
-    P: DrawTarget<Color = Rgb565>,
-    T: TouchPad,
-    H: Hooks,
-    S: rsk_fs::Storage,
-    R: rsk_device::Rng,
-{
-    fn request(&mut self, confirm: rsk_openpgp::Confirm<'_>) -> rsk_openpgp::Presence {
-        match self.confirm_wait(confirm) {
-            Outcome::Confirmed => rsk_openpgp::Presence::Confirmed,
-            Outcome::Declined => rsk_openpgp::Presence::Declined,
-            // OpenPGP/PIV run over CCID, which carries no CTAPHID_CANCEL.
-            Outcome::Timeout | Outcome::Cancelled => rsk_openpgp::Presence::Timeout,
-        }
-    }
-}
-
-impl<'a, P, T, H, S, R> rsk_otp::UserPresence for TouchPresence<'a, P, T, H, S, R>
-where
-    P: DrawTarget<Color = Rgb565>,
-    T: TouchPad,
-    H: Hooks,
-    S: rsk_fs::Storage,
-    R: rsk_device::Rng,
-{
-    fn request(&mut self, confirm: rsk_otp::Confirm<'_>) -> rsk_otp::Presence {
-        match self.confirm_wait(confirm) {
-            Outcome::Confirmed => rsk_otp::Presence::Confirmed,
-            Outcome::Declined => rsk_otp::Presence::Declined,
-            Outcome::Timeout | Outcome::Cancelled => rsk_otp::Presence::Timeout,
-        }
-    }
-}
-
-impl<'a, P, T, H, S, R> rsk_oath::UserPresence for TouchPresence<'a, P, T, H, S, R>
-where
-    P: DrawTarget<Color = Rgb565>,
-    T: TouchPad,
-    H: Hooks,
-    S: rsk_fs::Storage,
-    R: rsk_device::Rng,
-{
-    fn request(&mut self, confirm: rsk_oath::Confirm<'_>) -> rsk_oath::Presence {
-        match self.confirm_wait(confirm) {
-            Outcome::Confirmed => rsk_oath::Presence::Confirmed,
-            Outcome::Declined => rsk_oath::Presence::Declined,
-            Outcome::Timeout | Outcome::Cancelled => rsk_oath::Presence::Timeout,
-        }
-    }
-}
-
-impl<'a, P, T, H, S, R> rsk_rescue::UserPresence for TouchPresence<'a, P, T, H, S, R>
-where
-    P: DrawTarget<Color = Rgb565>,
-    T: TouchPad,
-    H: Hooks,
-    S: rsk_fs::Storage,
-    R: rsk_device::Rng,
-{
-    fn request(&mut self, confirm: rsk_rescue::Confirm<'_>) -> rsk_rescue::Presence {
-        match self.confirm_wait(confirm) {
-            Outcome::Confirmed => rsk_rescue::Presence::Confirmed,
-            Outcome::Declined => rsk_rescue::Presence::Declined,
-            Outcome::Timeout | Outcome::Cancelled => rsk_rescue::Presence::Timeout,
-        }
-    }
-}
-
-impl<'a, P, T, H, S, R> rsk_vendor::UserPresence for TouchPresence<'a, P, T, H, S, R>
-where
-    P: DrawTarget<Color = Rgb565>,
-    T: TouchPad,
-    H: Hooks,
-    S: rsk_fs::Storage,
-    R: rsk_device::Rng,
-{
-    fn request(&mut self, confirm: rsk_vendor::Confirm<'_>) -> rsk_vendor::Presence {
-        match self.confirm_wait(confirm) {
-            Outcome::Confirmed => rsk_vendor::Presence::Confirmed,
-            Outcome::Declined => rsk_vendor::Presence::Declined,
-            Outcome::Timeout | Outcome::Cancelled => rsk_vendor::Presence::Timeout,
-        }
-    }
-}
-
-impl<'a, P, T, H, S, R> rsk_mgmt::UserPresence for TouchPresence<'a, P, T, H, S, R>
-where
-    P: DrawTarget<Color = Rgb565>,
-    T: TouchPad,
-    H: Hooks,
-    S: rsk_fs::Storage,
-    R: rsk_device::Rng,
-{
-    fn request(&mut self, confirm: rsk_mgmt::Confirm<'_>) -> rsk_mgmt::Presence {
-        match self.confirm_wait(confirm) {
-            Outcome::Confirmed => rsk_mgmt::Presence::Confirmed,
-            Outcome::Declined => rsk_mgmt::Presence::Declined,
-            Outcome::Timeout | Outcome::Cancelled => rsk_mgmt::Presence::Timeout,
-        }
     }
 }
 

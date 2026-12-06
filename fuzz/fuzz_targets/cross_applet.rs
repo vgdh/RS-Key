@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 RS-Key contributors
 
-#![no_main]
+#![cfg_attr(not(test), no_main)]
 
 //! Stateful cross-applet fuzzing over the *shipped* wiring. Every other applet
 //! target drives ONE applet from a fresh state; this one builds the real
-//! [`rsk_device::CcidApplets`] — the same seven-applet registration, in the same
+//! [`rsk_device::CcidApplets`] — the same eight-applet registration, in the same
 //! order, that the firmware and `tools/emu` run — over one shared flash `Fs`, RNG
 //! and presence source, then replays an attacker-chosen sequence of transport
 //! verbs against it. Selection, chaining, each applet's PIN/MSE/auth state, the
@@ -32,14 +32,16 @@
 //! | `0xF1` | `reset_card()` — the ICC power transition |
 //! | `0xF2` | `reset_chaining()` — what the out-of-band on-pad VERIFY does first |
 //! | `0xF3` | `refresh_enabled()` — re-read the capability mask from flash |
-//! | `0xF4` | `factory_wipe()` — the device-wide reset |
+//! | `0xF4` | `Fs::factory_wipe` as the trusted display runs it — the device-wide reset |
 //! | `0xF5` | `handle_otp_hid(slot, payload)` — the keyboard interface |
 //! | `0xF6` | WRITE CONFIG `USB_ENABLED = be16(hi, lo)` — the capability mask |
+//! | `0xF7` | a scripted OATH SET CODE / VALIDATE route (algorithm, secret, challenge, variants); builds real APDUs and checks the HMACs |
 //! | anything else | a raw APDU, framed by `apdu_frame::next_frame`: one length byte then that many bytes, or `0xFF` for the extended-Lc escape |
 //!
 //! Beyond not panicking, the oracle is the set of rules this crate owns and no
-//! applet can enforce for itself: a reply always carries its status word and fits
-//! one CCID frame; an application the capability mask has disabled answers
+//! applet can enforce for itself: a reply carries its status word and fits one
+//! CCID frame, or is empty for a class the card does not serve and for no other;
+//! an application the capability mask has disabled answers
 //! `FILE_NOT_FOUND` to SELECT and an ungated one never does; a card reset leaves
 //! nothing selected for the PIN pad to paint for; READ CONFIG never goes silent;
 //! the mask never reports a capability this build does not have; a factory wipe
@@ -48,14 +50,24 @@
 
 use core::cell::RefCell;
 
-use libfuzzer_sys::fuzz_target;
+#[cfg(not(test))]
+use libfuzzer_sys as fuzzing;
+// DeviceInfo's `USB_ENABLED` tag — the one writable field that decides which
+// applets exist.
+use rsk_devconf::raw::TAG_USB_ENABLED;
 use rsk_device::{CcidApplets, Hooks};
 use rsk_fs::Fs;
 use rsk_fs::storage::ram::RamStorage;
+use rsk_sdk::apdu::INS_GET_RESPONSE;
 use rsk_sdk::{Apdu, Sw};
 
 mod apdu_frame;
 use apdu_frame::next_frame;
+
+mod cross_applet_oath;
+mod cross_applet_oath_script;
+use cross_applet_oath::OathOracle;
+use cross_applet_oath_script::oath_script;
 
 const SERIAL_ID: [u8; 8] = [0x12, 0x34, 0x56, 0x78, 1, 2, 3, 4];
 const SERIAL_HASH: [u8; 32] = [0x22; 32];
@@ -68,10 +80,8 @@ const INS_GENERATE: u8 = 0x47;
 /// The ykman vendor commands the FIDO transport serves: READ CONFIG must always
 /// answer, and WRITE CONFIG is its ungated twin on the default build.
 const CTAP_READ_CONFIG: u8 = 0x42;
+#[cfg(not(feature = "strict-config"))]
 const CTAP_WRITE_CONFIG: u8 = 0x43;
-/// DeviceInfo's `USB_ENABLED` tag — mirrors `rsk-mgmt`'s crate-private
-/// `TAG_USB_ENABLED`, the one writable field that decides which applets exist.
-const TAG_USB_ENABLED: u8 = 0x03;
 /// The four PIN references the trusted display's pad can be asked to collect.
 const PIN_REFS: [u8; 4] = [
     rsk_openpgp::consts::PW1_MODE81,
@@ -80,21 +90,27 @@ const PIN_REFS: [u8; 4] = [
     rsk_usb::secure_pin::PIV_PIN_P2,
 ];
 
-/// The seven applets in **registration order** — the order `CcidApplets` builds
+/// The eight applets in **registration order** — the order `CcidApplets` builds
 /// them in, which is what the dispatcher's enable mask is indexed by — each with
 /// the capability bit that gates it. `0` = ungated: management is the re-enable
 /// path and vendor/rescue are the recovery ones, so a disable is never final.
-const APPLETS: [(&[u8], u16); 7] = [
+/// FIDO's entry carries two bits because one AID serves two applications, and
+/// `cap_enabled` is an ANY test.
+const APPLETS: [(&[u8], u16); 8] = [
     (rsk_vendor::VENDOR_AID, 0),
-    (rsk_openpgp::consts::OPENPGP_AID, rsk_mgmt::CAP_OPENPGP),
+    (rsk_openpgp::consts::OPENPGP_AID, rsk_devconf::CAP_OPENPGP),
     (rsk_mgmt::MANAGEMENT_AID, 0),
-    (rsk_oath::OATH_AID, rsk_mgmt::CAP_OATH),
-    (rsk_otp::OTP_AID, rsk_mgmt::CAP_OTP),
-    (rsk_piv::PIV_AID, rsk_mgmt::CAP_PIV),
+    (rsk_oath::OATH_AID, rsk_devconf::CAP_OATH),
+    (rsk_otp::OTP_AID, rsk_devconf::CAP_OTP),
+    (rsk_piv::PIV_AID, rsk_devconf::CAP_PIV),
     (rsk_rescue::RESCUE_AID, 0),
+    (
+        rsk_fido::consts::FIDO_AID,
+        rsk_devconf::CAP_FIDO2 | rsk_devconf::CAP_U2F,
+    ),
 ];
 
-const OP_SELECT_MAX: u8 = 6;
+const OP_SELECT_MAX: u8 = 7;
 const OP_CTAP_MGMT: u8 = 0xF0;
 const OP_RESET_CARD: u8 = 0xF1;
 const OP_RESET_CHAINING: u8 = 0xF2;
@@ -102,6 +118,7 @@ const OP_REFRESH: u8 = 0xF3;
 const OP_FACTORY_WIPE: u8 = 0xF4;
 const OP_OTP_HID: u8 = 0xF5;
 const OP_SET_CAPS: u8 = 0xF6;
+const OP_OATH_SCRIPT: u8 = 0xF7;
 
 /// The board underneath the wiring. Every [`Hooks`] method stays at its default,
 /// which is what a build with none of that hardware does — and `rsa_search`'s
@@ -109,29 +126,15 @@ const OP_SET_CAPS: u8 = 0xF6;
 struct Board;
 impl Hooks<RamStorage> for Board {}
 
-/// One physical button behind all seven applet traits, as on the device. Confirms
-/// instantly so the presence-gated commands stay reachable for the fuzzer.
+/// One physical button behind every applet, as on the device. Confirms instantly
+/// so the presence-gated commands stay reachable for the fuzzer.
 struct Finger;
 
-macro_rules! impl_presence {
-    ($($m:ident),+ $(,)?) => {$(
-        impl $m::UserPresence for Finger {
-            fn request(&mut self, _confirm: $m::Confirm<'_>) -> $m::Presence {
-                $m::Presence::Confirmed
-            }
-        }
-    )+};
+impl rsk_sdk::UserPresence for Finger {
+    fn request(&mut self, _confirm: rsk_sdk::Confirm<'_>) -> rsk_sdk::Presence {
+        rsk_sdk::Presence::Confirmed
+    }
 }
-
-impl_presence!(
-    rsk_fido,
-    rsk_openpgp,
-    rsk_oath,
-    rsk_otp,
-    rsk_mgmt,
-    rsk_rescue,
-    rsk_vendor,
-);
 
 /// Deterministic host RNG; one instance feeds every applet, mirroring the single
 /// shared TRNG on device.
@@ -146,23 +149,11 @@ impl SeqRng {
     }
 }
 
-macro_rules! impl_rng {
-    ($($t:path),+ $(,)?) => {$(
-        impl $t for SeqRng {
-            fn fill(&mut self, buf: &mut [u8]) {
-                self.next(buf)
-            }
-        }
-    )+};
+impl rsk_sdk::Rng for SeqRng {
+    fn fill(&mut self, buf: &mut [u8]) {
+        self.next(buf)
+    }
 }
-
-impl_rng!(
-    rsk_fido::Rng,
-    rsk_openpgp::Rng,
-    rsk_oath::Rng,
-    rsk_otp::Rng,
-    rsk_rescue::Rng,
-);
 
 /// The rescue applet's board: no secure boot, no fuse this may burn, a session
 /// clock. Its deep OTP-lock / rollback arms belong to the dedicated `rescue_apdu`
@@ -188,6 +179,9 @@ impl rsk_rescue::Platform for RescueBoard {
     }
     fn request_reboot(&mut self, _bootsel: bool) {}
     fn read_page58_lock_raw(&self) -> Option<u32> {
+        Some(0)
+    }
+    fn pre_otp_left(&self) -> Option<u16> {
         Some(0)
     }
     fn lock_page58(&mut self) -> bool {
@@ -240,19 +234,22 @@ fn chunk<'a>(data: &'a [u8], i: &mut usize) -> &'a [u8] {
     s
 }
 
-fuzz_target!(|data: &[u8]| {
+pub(crate) fn exercise(data: &[u8]) {
     let fs = RefCell::new(Fs::new(RamStorage::new()));
     fs.borrow_mut().scan();
     let rng = RefCell::new(SeqRng(1));
     let board = RefCell::new(Board);
     let finger = RefCell::new(Finger);
     let rescue = RefCell::new(RescueBoard::default());
+    // The device's one FIDO session state, as the worker holds it.
+    let fido_state = RefCell::new(rsk_fido::FidoState::new());
 
     let mut ccid = CcidApplets::new(
         &fs,
         &rng,
         &board,
         &finger,
+        &fido_state,
         &rescue,
         VendorBoard,
         SERIAL_ID,
@@ -263,6 +260,8 @@ fuzz_target!(|data: &[u8]| {
         FLASH_SIZE,
         OPENPGP_MFR,
     );
+
+    let mut oath = OathOracle::default();
 
     let mut i = 0;
     while i < data.len() {
@@ -277,7 +276,11 @@ fuzz_target!(|data: &[u8]| {
                 sel[4] = aid.len() as u8;
                 sel[5..5 + aid.len()].copy_from_slice(aid);
                 let enabled = ccid.caps_enabled(cap);
-                let sw = status(ccid.handle_apdu(&sel[..5 + aid.len()]));
+                let enabled_applets = APPLETS.map(|(_, cap)| ccid.caps_enabled(cap));
+                let raw = &sel[..5 + aid.len()];
+                let res = ccid.handle_apdu(raw, 0);
+                let sw = status(res);
+                oath.observe(raw, res, enabled_applets);
                 // No applet's own `select` answers FILE_NOT_FOUND, so this is
                 // exactly the gate: `ykman config usb --disable X` really removes
                 // X, and the three ungated applets can never be removed at all.
@@ -303,6 +306,7 @@ fuzz_target!(|data: &[u8]| {
             }
             OP_RESET_CARD => {
                 ccid.reset_card();
+                oath.reset_card();
                 for p2 in PIN_REFS {
                     // Nothing is selected, so the pad must not be painted for any
                     // reference — audit run-36, where the check ran on the VERIFY
@@ -310,24 +314,40 @@ fuzz_target!(|data: &[u8]| {
                     assert!(!ccid.pin_ref_ready(p2), "pin pad armed for {p2:#04x}");
                 }
             }
-            OP_RESET_CHAINING => ccid.reset_chaining(),
+            OP_RESET_CHAINING => {
+                ccid.reset_chaining();
+                oath.clear_chaining();
+            }
             OP_REFRESH => {
                 let mask = ccid.refresh_enabled();
                 assert_eq!(
-                    mask & !rsk_mgmt::SUPPORTED_CAPS,
+                    mask & !rsk_devconf::SUPPORTED_CAPS,
                     0,
                     "the mask enables a capability this build does not have"
                 );
             }
             OP_FACTORY_WIPE => {
-                if ccid.factory_wipe() {
+                // The trusted display's device-wide wipe, with its predicates
+                // (rsk-display's pin.rs), run while the CCID applets stay live.
+                let wiped = fs
+                    .borrow_mut()
+                    .factory_wipe(
+                        rsk_fido::survives_factory_reset,
+                        rsk_fido::is_fido_seed_fid,
+                        rsk_device::gates_wiped_last,
+                    )
+                    .is_ok();
+                if wiped {
                     // The wipe is not allowed to spare `EF_DEV_CONF`, or an owner
                     // who disabled every application has no way back.
                     assert_eq!(
-                        rsk_mgmt::read_enabled_caps(&mut fs.borrow_mut()),
-                        rsk_mgmt::SUPPORTED_CAPS,
+                        rsk_devconf::read_enabled_caps(&mut fs.borrow_mut()),
+                        rsk_devconf::SUPPORTED_CAPS,
                         "a factory wipe left the enabled-applications record behind"
                     );
+                    // The OATH access code is a gate, not a credential; the
+                    // device-wide wipe removes it with the rest of the applets.
+                    oath.factory_wipe();
                 }
             }
             OP_OTP_HID => {
@@ -336,7 +356,7 @@ fuzz_target!(|data: &[u8]| {
                 let mut payload = [0u8; 64];
                 let n = body.len().min(payload.len());
                 payload[..n].copy_from_slice(&body[..n]);
-                let otp_on = ccid.caps_enabled(rsk_mgmt::CAP_OTP);
+                let otp_on = ccid.caps_enabled(rsk_devconf::CAP_OTP);
                 let (_, len, _) = ccid.handle_otp_hid(slot, &payload);
                 if !otp_on && rsk_otp::is_function_slot(slot) {
                     assert_eq!(
@@ -352,15 +372,48 @@ fuzz_target!(|data: &[u8]| {
                 let hi = byte(data, &mut i);
                 let lo = byte(data, &mut i);
                 let blob = [0x04, TAG_USB_ENABLED, 0x02, hi, lo];
+                #[cfg(not(feature = "strict-config"))]
                 let _ = ccid.ctap_mgmt(CTAP_WRITE_CONFIG, &blob);
+                // That arm is the default build's; `strict-config` compiles none, so
+                // the record goes in through the function it calls. Without this the
+                // mask is stuck on and the SELECT gate above only ever checks one side.
+                #[cfg(feature = "strict-config")]
+                let _ = rsk_devconf::persist_touched(
+                    &rsk_sdk::serial4(SERIAL_ID),
+                    &mut fs.borrow_mut(),
+                    &blob[1..],
+                );
+            }
+            OP_OATH_SCRIPT => {
+                let alg = byte(data, &mut i);
+                let secret_len = byte(data, &mut i);
+                let fill = byte(data, &mut i);
+                let mut host_challenge = [0u8; 8];
+                for b in &mut host_challenge {
+                    *b = byte(data, &mut i);
+                }
+                let variants = byte(data, &mut i);
+                // A disabled OATH answers FILE_NOT_FOUND to SELECT, and a code a
+                // previous record installed is a secret this route cannot know.
+                if ccid.caps_enabled(rsk_devconf::CAP_OATH) && !oath.code_set() {
+                    oath_script(
+                        &mut ccid,
+                        &mut oath,
+                        alg,
+                        secret_len,
+                        fill,
+                        host_challenge,
+                        variants,
+                    );
+                }
             }
             // A raw APDU. The length is its own byte rather than the opcode's:
             // reserving `0x00`–`0x06` would otherwise make every 4-, 5- and
             // 6-byte APDU — case 1 and case 2 — unreachable.
             _ => {
                 // `next_frame`, not `chunk`: this is the only target that reaches
-                // the dispatcher's 2038-byte chaining buffer and its GET RESPONSE
-                // tail, and neither is reachable from a one-byte length.
+                // the dispatcher's chaining buffer and its GET RESPONSE tail, and
+                // neither is reachable from a one-byte length.
                 let Some((frame, tail)) = next_frame(&data[i..]) else {
                     break;
                 };
@@ -372,8 +425,24 @@ fuzz_target!(|data: &[u8]| {
                 if matches!(Apdu::parse(raw), Ok(p) if p.ins == INS_GENERATE) {
                     continue;
                 }
-                let _ = status(ccid.handle_apdu(raw));
+                let enabled = APPLETS.map(|(_, cap)| ccid.caps_enabled(cap));
+                let res = ccid.handle_apdu(raw, 0);
+                oath.observe(raw, res, enabled);
+                // An unserved class is answered with nothing, as by a YubiKey 5.8.0;
+                // a GET RESPONSE under one still collects a tail that is owed.
+                match Apdu::parse(raw) {
+                    Ok(p) if !p.is_served_over_ccid() && p.ins != INS_GET_RESPONSE => {
+                        assert!(res.is_empty(), "an unserved class got {res:02X?}");
+                    }
+                    Ok(p) if !p.is_served_over_ccid() && res.is_empty() => {}
+                    _ => {
+                        let _ = status(res);
+                    }
+                }
             }
         }
     }
-});
+}
+
+#[cfg(not(test))]
+fuzzing::fuzz_target!(|data: &[u8]| exercise(data));

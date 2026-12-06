@@ -23,6 +23,7 @@ import subprocess
 import pytest
 
 import bcd_gate
+import gate_lines
 
 MAIN = """#![no_std]
 
@@ -83,7 +84,7 @@ CHANGELOG = """# Changelog
 
 ## [Unreleased]
 
-- the first entry
+- the first entry. **bcdDevice \u2192 0x0100.**
 """
 
 
@@ -107,6 +108,8 @@ class Tree:
         self.write("docs/protocol.md", "# Protocol\n")
         self.write("CHANGELOG.md", CHANGELOG)
         self.git("init", "-q")
+        self.git("config", "user.name", "t")
+        self.git("config", "user.email", "t@t")
         self.commit("the tree, and 0x0100")
 
     def write(self, rel, text):
@@ -143,8 +146,9 @@ class Tree:
     def bump(self, to="0x0101"):
         self.edit("firmware/src/main.rs", "0x0100", to)
 
-    def note(self):
-        self.append("CHANGELOG.md", "- a second entry\n")
+    def note(self, names="0x0101"):
+        """An [Unreleased] entry that NAMES the value, the way every real one does."""
+        self.append("CHANGELOG.md", f"- a second entry. **bcdDevice \u2192 {names}.**\n")
 
     def problems(self, landed_over=("", "")):
         """Audited with no landing debt unless a case asks for one: the fixture
@@ -265,6 +269,50 @@ def test_a_cfg_attribute_sharing_a_line_with_code(tree):
     assert only(tree.problems(), "TIMEOUT_MS")
 
 
+@pytest.fixture
+def inline_tree(tree):
+    tree.edit("crates/rsk-a/src/lib.rs", "pub fn judge", "#[inline]\npub fn judge")
+    tree.bump()
+    tree.note()
+    tree.commit("inline the method and bump its build")
+    return tree
+
+
+def test_coverage_only_inline_rewrite_keeps_the_ordinary_attribute(inline_tree):
+    inline_tree.edit("crates/rsk-a/src/lib.rs", "#[inline]",
+                     "#[cfg_attr(not(coverage), inline)]")
+    inline_tree.append("crates/rsk-a/src/lib.rs", "\n// coverage workaround\n")
+    assert inline_tree.problems() == []
+
+
+@pytest.mark.parametrize("replacement", [
+    "#[cfg_attr(not(coverage), inline(always))]",
+    "#[cfg_attr(coverage, inline)]",
+    "#[cfg_attr(not(coverage), inline)] pub const EXTRA: u8 = 1;",
+])
+def test_other_inline_or_coverage_attributes_still_count(inline_tree, replacement):
+    inline_tree.edit("crates/rsk-a/src/lib.rs", "#[inline]", replacement)
+    assert only(inline_tree.problems(), "crates/rsk-a/src/lib.rs")
+
+
+def test_coverage_inline_rewrite_does_not_hide_accompanying_code(inline_tree):
+    inline_tree.edit("crates/rsk-a/src/lib.rs", "#[inline]",
+                     "#[cfg_attr(not(coverage), inline)]")
+    inline_tree.edit("crates/rsk-a/src/lib.rs", "byte < 0x80", "byte < 0x81")
+    assert only(inline_tree.problems(), "byte < 0x80")
+
+
+def test_inline_text_inside_a_raw_string_is_still_a_changed_value(tree):
+    value = 'pub const TEXT: &str = r#"\n#[inline]\n"#;'
+    tree.append("crates/rsk-a/src/lib.rs", "\n" + value + "\n")
+    tree.bump()
+    tree.note()
+    tree.commit("add the text value and bump its build")
+    tree.edit("crates/rsk-a/src/lib.rs", value,
+              value.replace("#[inline]", "#[cfg_attr(not(coverage), inline)]"))
+    assert only(tree.problems(), "#[inline]")
+
+
 def test_un_gating_a_test_module_puts_it_in_the_image(tree):
     tree.edit("crates/rsk-a/src/lib.rs", "#[cfg(test)]\nmod tests;", "pub mod tests;")
     tree.append("crates/rsk-a/src/tests.rs", "\npub const NOW_SHIPPED: u8 = 1;\n")
@@ -351,6 +399,21 @@ def test_a_newly_added_cfg_hook(tree):
     assert tree.problems() == []
 
 
+def test_a_sibling_gated_above_a_multi_line_attribute(tree):
+    """rustfmt breaks a long `#[allow(…)]` over lines, and the `cfg` above it is
+    what gates the module: a test-only change behind it owes no bump."""
+    tree.append(
+        "crates/rsk-a/src/lib.rs",
+        '\n#[cfg(test)]\n#[allow(\n    clippy::panic,\n    reason = "a fixture"\n)]\n'
+        '#[path = "lib_tests.rs"]\nmod more;\n',
+    )
+    tree.bump()
+    tree.note()
+    tree.commit("hook the sibling in, and 0x0101")
+    tree.append("crates/rsk-a/src/lib_tests.rs", "\n#[test]\nfn more() {}\n")
+    assert tree.problems() == []
+
+
 def test_a_dev_dependency(tree):
     tree.edit("crates/rsk-a/Cargo.toml", 'hex-literal = "1"', 'hex-literal = "2"')
     assert tree.problems() == []
@@ -388,6 +451,22 @@ def test_a_cfg_attribute_over_shipped_code(tree):
     """`#[cfg(not(kani))]` emits nothing; what it gates is judged on its own lines."""
     tree.edit("crates/rsk-a/src/lib.rs", "pub fn judge", "#[cfg(not(kani))]\npub fn judge")
     assert tree.problems() == []
+
+
+def test_a_line_inside_a_cfg_gated_region_is_not_excused(tree):
+    """The arm this file gives up, pinned so it stays given up rather than found again.
+
+    A cfg-gated FILE is excused off the module graph; a cfg-gated REGION inside an
+    ordinary file is not, because only the attribute line itself is read. So a
+    constant the image cannot reach still moves the counter — measured on the real
+    tree at 0x0994, and measured for cost too: over 250 commits the line filter
+    fires on 51 and exactly ONE of those is excusable this way. Closing it needs a
+    cfg-expression evaluator and an item-extent finder in Python, and their failure
+    direction is to excuse a line that ships. Wrong the safe way round at 1-in-51
+    beats right-with-a-parser that can be wrong the other way.
+    """
+    tree.append("crates/rsk-a/src/lib.rs", "\n#[cfg(kani)]\npub const SHRUNK: u8 = 3;\n")
+    assert only(tree.problems(), "pub const SHRUNK")
 
 
 # --- the span, across commits -------------------------------------------------
@@ -435,6 +514,37 @@ def test_the_counter_may_not_stand_still_across_a_bump_commit(tree):
     assert only(tree.problems(), "it only goes up")
 
 
+def side_line_merged(tree, merged_value=None):
+    """A side line that bumps to 0x0101, merged into a main line that changed code
+    without a bump; the merge commit then bumps to `merged_value`, or keeps 0x0101."""
+    tree.git("checkout", "-q", "-b", "side")
+    tree.append("crates/rsk-a/src/helper.rs", "\npub fn side() -> u8 { 2 }\n")
+    tree.bump()
+    tree.note()
+    tree.commit("side, and 0x0101")
+    tree.git("checkout", "-q", "-")
+    tree.append("crates/rsk-a/src/lib.rs", "\npub const MAIN_ONLY: u8 = 3;\n")
+    tree.commit("main, unbumped")
+    tree.git("merge", "-q", "--no-ff", "--no-commit", "side")
+    if merged_value:
+        tree.edit("firmware/src/main.rs", "0x0101", merged_value)
+        tree.note(merged_value)
+    tree.commit("merge side")
+
+
+def test_a_merge_that_bumps_is_the_bump(tree):
+    """`git log -G` lists no merge unless asked, and the side line's bump read as the
+    last one: every change the main line brought through the merge was unbumped."""
+    side_line_merged(tree, "0x0102")
+    assert tree.problems() == []
+
+
+def test_a_merge_that_keeps_the_side_lines_number_is_no_bump(tree):
+    """A new image under 0x0101, which the side line's build already carried."""
+    side_line_merged(tree)
+    assert only(tree.problems(), "MAIN_ONLY")
+
+
 def test_the_binding_renamed_away(tree):
     tree.edit("firmware/src/main.rs", "let device_release: u16", "let rel: u16")
     assert only(tree.problems(), "no longer binds")
@@ -461,6 +571,60 @@ def test_a_bump_with_a_changelog_entry(tree):
     tree.bump()
     tree.note()
     assert tree.problems() == []
+
+
+def test_a_changelog_entry_that_names_no_value(tree):
+    """The hole three shipped builds went through: the file MOVED and the row was
+    green, so `git diff --name-only` said yes to an entry that records nothing."""
+    tree.bump()
+    tree.append("CHANGELOG.md", "- a second entry\n")
+    assert only(tree.problems(), "no line it ADDS reads")
+
+
+def test_a_changelog_entry_that_names_the_wrong_value(tree):
+    """What an `any 0x…` reading of the same rule would pass: the entry names a
+    value, just not the one the counter now holds."""
+    tree.bump()
+    tree.note("0x0100")
+    assert only(tree.problems(), "no line it ADDS reads")
+
+
+def test_the_value_must_be_named_by_a_line_this_span_ADDS(tree):
+    """An older entry already spelling the value is not this bump's record — the
+    file is append-only, so a whole-file search is satisfied by history."""
+    tree.append("CHANGELOG.md", "- an older build. **bcdDevice \u2192 0x0101.**\n")
+    tree.commit("an entry that names a value nothing has reached yet")
+    tree.bump()
+    tree.append("CHANGELOG.md", "- a second entry\n")
+    assert only(tree.problems(), "no line it ADDS reads")
+
+
+def test_a_named_value_in_lower_case(tree):
+    """`0x010a` and `0x010A` are one build; only one of them may not be a red row."""
+    tree.bump("0x010A")
+    tree.note("0x010a")
+    assert tree.problems() == []
+
+
+def test_prose_that_merely_quotes_the_value_is_not_a_record_of_the_bump(tree):
+    """The hole the FIRST cut of this rule had, found by driving the row rather
+    than the function: an entry whose own bcd line was a placeholder passed,
+    because a sentence elsewhere in the same batch happened to mention the hex."""
+    tree.bump()
+    tree.append(
+        "CHANGELOG.md",
+        "- a second entry. **bcdDevice \u2192 the manager will fill this in.**\n"
+        "  The guard rejects `0x0101` when it stands alone in prose like this.\n",
+    )
+    assert only(tree.problems(), "no line it ADDS reads")
+
+
+def test_a_longer_hex_is_not_the_value(tree):
+    """`0x0101` is not named by an entry that says `0x01010` — the bound is on the
+    right, where a substring test has none."""
+    tree.bump()
+    tree.note("0x01010")
+    assert only(tree.problems(), "no line it ADDS reads")
 
 
 def test_the_entry_may_arrive_in_the_next_commit(tree):
@@ -530,7 +694,7 @@ def test_a_green_run_says_nothing_but_its_summary(tree, monkeypatch, capsys):
 
 def test_check_sh_still_runs_the_guard():
     check = (bcd_gate.ROOT / "scripts/check.sh").read_text()
-    assert "scripts/bcd_gate.py" in check
+    assert gate_lines.runs(check, "scripts/bcd_gate.py")
 
 
 def test_the_tests_are_named_after_the_guard():

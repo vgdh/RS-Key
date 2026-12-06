@@ -8,9 +8,8 @@ license = "AGPL-3.0-only"
 edition = "2024"
 publish = false
 
-# `cfg(kani)` guards the proof harnesses (set by `cargo kani`, unknown to rustc).
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+[lints]
+workspace = true
 
 [features]
 # `scripts/kani.sh` only, and empty here — this crate pulls no hashing
@@ -24,3 +23,4 @@ kani-soft = []
 # lives here, host-tested against a recording target — exactly like `rsk-led`'s
 # codec. The firmware's `display.rs` only supplies the real ST7789 draw target.
 embedded-graphics = { workspace = true }
+siphasher = { workspace = true }

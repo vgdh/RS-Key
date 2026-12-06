@@ -9,7 +9,7 @@
 //! AID are both derived from the device serial: the PIN KDF roots on
 //! `serial_hash` (`kbase = HKDF(SALT_NOOTP, serial_hash)`, see
 //! `rsk_crypto::kdf`), and `full_aid` splices the BCD-encoded 8-digit device
-//! serial (`serial_bcd(rsk_mgmt::serial4(serial_id))`) in at offset 10.
+//! serial (`serial_bcd(rsk_sdk::serial4(serial_id))`) in at offset 10.
 //! `firmware/src/main.rs` computes both from a single boot-time read,
 //! `serial_id = get_chipid().unwrap_or(0)`, `serial_hash = sha256(serial_id)`.
 //!
@@ -68,6 +68,7 @@ fn dev<'a>(serial_id: &'a [u8; 8], serial_hash: &'a [u8; 32]) -> Device<'a> {
         serial_hash,
         serial_id,
         otp_key: None,
+        latched: false,
     }
 }
 
@@ -134,11 +135,11 @@ fn serial_change_rejects_the_correct_pin() {
     );
 
     // A boot whose serial differs (modelled as the unwrap_or(0) fallback), same
-    // flash, same correct PIN → rejected as 63 C2 (gpg: "Bad PIN").
+    // flash, same correct PIN → rejected as a wrong PIN, 6982 (gpg: "Bad PIN").
     let mut app_b = applet(id_b, hash_b, &rng, &presence);
     assert_eq!(
         verify_pw1(&mut app_b, &mut fs, consts::PW1_DEFAULT),
-        Sw::new(0x63, 0xC2),
+        Sw::SECURITY_STATUS_NOT_SATISFIED,
         "a changed serial rejects the correct PIN (the verifier is serial-bound)"
     );
 
@@ -200,7 +201,7 @@ fn serial_bcd_matches_yubikey_encoding() {
 }
 
 /// The OpenPGP card serial in the AID is the BCD of the device serial the other
-/// applets report (`rsk_mgmt::serial4`, PIV `INS 0xF8`) — the YubiKey convention,
+/// applets report (`rsk_sdk::serial4`, PIV `INS 0xF8`) — the YubiKey convention,
 /// so `gpg` renders it as the same decimal. Before this, OpenPGP spliced the *raw*
 /// chip-id bytes, so one device advertised two unrelated serials (issue #44).
 #[test]
@@ -215,7 +216,7 @@ fn card_aid_serial_matches_device_serial() {
 
     assert_eq!(
         &aid[10..14],
-        &crate::files::serial_bcd(&rsk_mgmt::serial4(id)),
+        &crate::files::serial_bcd(&rsk_sdk::serial4(id)),
         "the OpenPGP AID serial must be the BCD of the 8-digit device serial (== PIV F8)"
     );
     // The raw chip-id bytes must NOT leak into the AID.
@@ -285,11 +286,11 @@ fn serial_change_burns_retries_and_blocks_the_good_boot() {
     let mut app_b = applet(id_b, hash_b, &rng, &presence);
     assert_eq!(
         verify_pw1(&mut app_b, &mut fs, consts::PW1_DEFAULT),
-        Sw::new(0x63, 0xC2)
+        Sw::SECURITY_STATUS_NOT_SATISFIED
     );
     assert_eq!(
         verify_pw1(&mut app_b, &mut fs, consts::PW1_DEFAULT),
-        Sw::new(0x63, 0xC1)
+        Sw::SECURITY_STATUS_NOT_SATISFIED
     );
     assert_eq!(
         verify_pw1(&mut app_b, &mut fs, consts::PW1_DEFAULT),

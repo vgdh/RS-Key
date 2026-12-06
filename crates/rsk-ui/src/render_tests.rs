@@ -8,8 +8,235 @@ use super::*;
 use crate::{HomeView, PANEL_H, SuccessKind};
 use embedded_graphics::{Pixel, geometry::OriginDimensions};
 
+#[path = "render_passkey_updates_tests.rs"]
+mod passkey_updates;
+
 fn has_color(d: &Rec, r: Rect, c: Rgb565) -> bool {
     (r.y..r.y + r.h).any(|y| (r.x..r.x + r.w).any(|x| d.at(x, y) == c))
+}
+
+#[test]
+fn home_updates_with_an_unchanged_pin_match_a_full_render() {
+    for (old, new) in [
+        (StatusKind::Idle, StatusKind::Idle),
+        (StatusKind::Processing, StatusKind::Touch),
+    ] {
+        let previous = HomeView {
+            status: old,
+            pin_set: true,
+            passkeys: 1,
+        };
+        let next = HomeView {
+            status: new,
+            passkeys: 2,
+            ..previous
+        };
+        let mut actual = Rec::new();
+        render(&mut actual, &Screen::Home(previous)).unwrap();
+        render_home_change(&mut actual, &previous, &next).unwrap();
+        let mut expected = Rec::new();
+        render(&mut expected, &Screen::Home(next)).unwrap();
+        assert_eq!(actual.px, expected.px);
+        assert!(!actual.oob);
+    }
+}
+
+#[test]
+fn a_list_row_without_an_icon_chip_keeps_the_row_background() {
+    let mut chipped = Rec::new();
+    let mut plain = Rec::new();
+    for (target, chip) in [(&mut chipped, true), (&mut plain, false)] {
+        components::list::row(
+            target,
+            PK_LIST_TOP,
+            0,
+            Glyph::Key,
+            "example.com",
+            None,
+            false,
+            chip,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(!target.oob);
+    }
+    assert_ne!(chipped.px, plain.px);
+    assert!(has_color(
+        &chipped,
+        crate::row_rect(PK_LIST_TOP, 0),
+        theme::CHIP
+    ));
+    assert!(!has_color(
+        &plain,
+        crate::row_rect(PK_LIST_TOP, 0),
+        theme::CHIP
+    ));
+}
+
+#[test]
+fn an_empty_add_passkey_account_has_no_placeholder_label() {
+    let rp = Label::clamp(b"example.com");
+    let mut empty = Rec::new();
+    render_add_passkey(&mut empty, &rp, &Label::default()).unwrap();
+    let mut named = Rec::new();
+    render_add_passkey(&mut named, &rp, &Label::clamp(b"alice")).unwrap();
+    assert_ne!(empty.px, named.px);
+    assert!(!empty.oob);
+}
+
+#[test]
+fn singleton_and_absent_applet_metadata_have_distinct_panel_images() {
+    let mut plural = Rec::new();
+    render_apps(
+        &mut plural,
+        &AppsView {
+            openpgp_keys: 2,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut singleton = Rec::new();
+    render_apps(
+        &mut singleton,
+        &AppsView {
+            openpgp_keys: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_ne!(singleton.px, plural.px);
+    assert!(!singleton.oob);
+    let mut recorded = Rec::new();
+    render_openpgp_key(
+        &mut recorded,
+        &PgpKeyView {
+            present: true,
+            created: true,
+            has_fp: true,
+            fingerprint: [0x55; 20],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut absent = Rec::new();
+    render_openpgp_key(
+        &mut absent,
+        &PgpKeyView {
+            present: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_ne!(recorded.px, absent.px);
+    assert!(!absent.oob);
+    let mut preceding = None;
+    for cert in [false, true] {
+        let mut target = Rec::new();
+        render_piv_extra(
+            &mut target,
+            &[PivExtraRow {
+                slot: 0x82,
+                cert,
+                ..Default::default()
+            }],
+            0,
+            1,
+        )
+        .unwrap();
+        assert!(!target.oob);
+        if let Some(pixels) = preceding {
+            assert_ne!(target.px, pixels);
+        }
+        preceding = Some(target.px);
+    }
+    let mut target = Rec::new();
+    render_backup(
+        &mut target,
+        &BackupView {
+            sealed: false,
+            has_seed: true,
+            exportable: false,
+            can_reveal: false,
+        },
+    )
+    .unwrap();
+    assert!(target.drew_anything());
+    assert!(!target.oob);
+}
+
+#[test]
+fn optional_header_row_and_empty_group_variants_stay_inside_the_panel() {
+    for accent in [false, true] {
+        for right in [None, Some(Glyph::Globe)] {
+            let mut target = Rec::new();
+            render_header(&mut target, "Header", accent, right).unwrap();
+            assert!(target.drew_anything());
+            assert!(!target.oob);
+        }
+    }
+    for chip in [false, true] {
+        for chevron in [false, true] {
+            let mut target = Rec::new();
+            row_body(
+                &mut target,
+                Rect::new(16, 60, 208, 48),
+                Glyph::Globe,
+                "Service",
+                None,
+                chevron,
+                chip,
+            )
+            .unwrap();
+            assert!(target.drew_anything());
+            assert!(!target.oob);
+        }
+    }
+    let mut target = Rec::new();
+    group_card(&mut target, 60, 0).unwrap();
+    assert!(!target.wrote_anything());
+    assert_eq!(service_glyph("SSH: example.com"), Glyph::Terminal);
+    assert_eq!(service_glyph("example.com"), Glyph::Globe);
+    let mut count = [0; 1];
+    assert_eq!(fmt_count(65535, "accounts", &mut count), "");
+}
+
+#[test]
+fn multibyte_ellipses_preserve_character_boundaries_and_clip_every_pixel() {
+    let clip = Rect::new(16, 60, 80, 32);
+    for text in [
+        "éééééééééééééééé",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    ] {
+        for right in [false, true] {
+            let mut target = Rec::new();
+            if right {
+                text_right_ellipsized(
+                    &mut target,
+                    text,
+                    EgPoint::new(16, 80),
+                    Role::Body,
+                    theme::TEXT,
+                    clip,
+                    true,
+                )
+                .unwrap();
+            } else {
+                text_left_ellipsized(
+                    &mut target,
+                    text,
+                    EgPoint::new(16, 80),
+                    Role::Body,
+                    theme::TEXT,
+                    clip,
+                    true,
+                )
+                .unwrap();
+            }
+            assert!(target.wrote_in(clip));
+            assert!(!target.wrote_outside(clip));
+        }
+    }
 }
 
 fn has_aa_color(d: &Rec, r: Rect, fg: Rgb565, bg: Rgb565) -> bool {
@@ -25,15 +252,17 @@ fn has_aa_color(d: &Rec, r: Rect, fg: Rgb565, bg: Rgb565) -> bool {
 /// A `DrawTarget` that records into a 240×320 buffer and, like a real panel,
 /// clips out-of-bounds pixels — but flags that it had to (`oob`), so a test can
 /// assert a screen stayed inside the panel.
-struct Rec {
-    px: std::vec::Vec<Rgb565>,
-    oob: bool,
+pub(super) struct Rec {
+    pub(super) px: std::vec::Vec<Rgb565>,
+    writes: std::vec::Vec<bool>,
+    pub(super) oob: bool,
 }
 
 impl Rec {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             px: std::vec![BG; PANEL_W as usize * PANEL_H as usize],
+            writes: std::vec![false; PANEL_W as usize * PANEL_H as usize],
             oob: false,
         }
     }
@@ -45,6 +274,24 @@ impl Rec {
     }
     fn drew_anything(&self) -> bool {
         self.px.iter().any(|&c| c != BG)
+    }
+    fn reset_writes(&mut self) {
+        self.writes.fill(false);
+    }
+    fn wrote_anything(&self) -> bool {
+        self.writes.iter().any(|&wrote| wrote)
+    }
+    fn wrote_outside(&self, r: Rect) -> bool {
+        self.writes.iter().enumerate().any(|(i, &wrote)| {
+            let p = Point::new((i % PANEL_W as usize) as u16, (i / PANEL_W as usize) as u16);
+            wrote && !r.contains(p)
+        })
+    }
+    fn wrote_in(&self, r: Rect) -> bool {
+        self.writes.iter().enumerate().any(|(i, &wrote)| {
+            let p = Point::new((i % PANEL_W as usize) as u16, (i / PANEL_W as usize) as u16);
+            wrote && r.contains(p)
+        })
     }
 }
 
@@ -67,7 +314,9 @@ impl DrawTarget for Rec {
                 && (p.x as u32) < PANEL_W as u32
                 && (p.y as u32) < PANEL_H as u32
             {
-                self.px[p.y as usize * PANEL_W as usize + p.x as usize] = c;
+                let i = p.y as usize * PANEL_W as usize + p.x as usize;
+                self.px[i] = c;
+                self.writes[i] = true;
             } else {
                 self.oob = true;
             }
@@ -201,6 +450,99 @@ fn every_home_status_fits_and_draws_with_nav() {
 }
 
 #[test]
+fn home_fact_change_repaints_only_the_typed_card() {
+    let previous = HomeView {
+        status: StatusKind::Idle,
+        pin_set: false,
+        passkeys: 1234,
+    };
+    let next = HomeView {
+        status: StatusKind::Idle,
+        pin_set: true,
+        passkeys: 7,
+    };
+    let mut actual = Rec::new();
+    render(&mut actual, &Screen::Home(previous)).unwrap();
+    actual.reset_writes();
+    render_home_change(&mut actual, &previous, &next).unwrap();
+
+    let mut expected = Rec::new();
+    render(&mut expected, &Screen::Home(next)).unwrap();
+    assert_eq!(
+        actual.px, expected.px,
+        "partial Home card differs from a full paint"
+    );
+
+    let first = crate::row_rect(HOME_CARD_TOP, 0);
+    let last = crate::row_rect(HOME_CARD_TOP, 2);
+    let card = Rect::new(first.x, first.y, first.w, last.y + last.h - first.y);
+    assert!(actual.wrote_anything());
+    assert!(
+        !actual.wrote_outside(card),
+        "Home fact change touched stable chrome"
+    );
+    assert!(
+        !actual.wrote_in(first),
+        "Home fact change repainted the unchanged USB row"
+    );
+}
+
+#[test]
+fn hidden_home_facts_and_identical_views_do_not_draw() {
+    let previous = HomeView {
+        status: StatusKind::Processing,
+        pin_set: false,
+        passkeys: 2,
+    };
+    let next = HomeView {
+        passkeys: 99,
+        ..previous
+    };
+    let mut d = Rec::new();
+    render(&mut d, &Screen::Home(previous)).unwrap();
+    d.reset_writes();
+    render_home_change(&mut d, &previous, &next).unwrap();
+    assert!(
+        !d.wrote_anything(),
+        "a hidden Home fact rebuilt visible components"
+    );
+    render_home_change(&mut d, &next, &next).unwrap();
+    assert!(
+        !d.wrote_anything(),
+        "an identical Home view produced damage"
+    );
+}
+
+#[test]
+fn home_mode_change_repaints_content_but_preserves_chrome() {
+    let previous = HomeView {
+        status: StatusKind::Idle,
+        pin_set: true,
+        passkeys: 12,
+    };
+    let next = HomeView {
+        status: StatusKind::Touch,
+        ..previous
+    };
+    let mut actual = Rec::new();
+    render(&mut actual, &Screen::Home(previous)).unwrap();
+    actual.reset_writes();
+    render_home_change(&mut actual, &previous, &next).unwrap();
+
+    let mut expected = Rec::new();
+    render(&mut expected, &Screen::Home(next)).unwrap();
+    assert_eq!(
+        actual.px, expected.px,
+        "partial Home mode change differs from a full paint"
+    );
+    let content = Rect::new(0, STATUS_BAR_H, PANEL_W, NAV_TOP - STATUS_BAR_H);
+    assert!(
+        !actual.wrote_outside(content),
+        "Home mode change touched fixed chrome"
+    );
+}
+
+#[test]
 fn passkeys_list_paints_rows_in_their_hit_rects() {
     let rows = [
         RpRow {
@@ -225,6 +567,51 @@ fn passkeys_list_paints_rows_in_their_hit_rects() {
         );
     }
     assert!(has_color(&d, crate::nav_tab_rect(1), theme::ACCENT));
+}
+
+#[test]
+fn passkeys_page_damage_preserves_title_and_navigation() {
+    let stable = RpRow {
+        id: Label::clamp(b"stable.example"),
+        nick: Label::default(),
+        accounts: 1,
+    };
+    let previous = [
+        stable,
+        RpRow {
+            id: Label::clamp(b"first.example"),
+            nick: Label::default(),
+            accounts: 12,
+        },
+    ];
+    let next = [
+        stable,
+        RpRow {
+            id: Label::clamp(b"second.example"),
+            nick: Label::clamp(b"Work"),
+            accounts: 1,
+        },
+    ];
+    let mut actual = Rec::new();
+    render_passkeys_list(&mut actual, &previous, 0, 7).unwrap();
+    actual.reset_writes();
+    render_passkeys_page(&mut actual, &previous, 0, 7, &next, 1, 7).unwrap();
+
+    let mut expected = Rec::new();
+    render_passkeys_list(&mut expected, &next, 1, 7).unwrap();
+    assert_eq!(
+        actual.px, expected.px,
+        "partial Passkeys page differs from a full paint"
+    );
+    assert!(actual.wrote_anything());
+    assert!(
+        !actual.wrote_outside(PAGED_BODY_RECT),
+        "Passkeys page change touched fixed title or navigation"
+    );
+    assert!(
+        !actual.wrote_in(crate::row_rect(PK_LIST_TOP, 0)),
+        "Passkeys page change repainted an unchanged typed row"
+    );
 }
 
 #[test]
@@ -914,6 +1301,7 @@ const CEREMONY_TITLES: &[&str] = &[
     "Require anti-rollback?",
     "Seal backup forever?",
     "Set OATH PIN?",
+    "Set config lock?",
     "Show OATH code?",
     "Sign audit log?",
     "Sign data?",
@@ -1245,6 +1633,7 @@ fn view(page: SettingsPage) -> SettingsView {
         device_pin_set: true,
         fido_pin_set: true,
         backup_sealed: true,
+        scramble_pin: false,
     }
 }
 
@@ -1301,9 +1690,9 @@ fn security_page_paints_every_row_under_either_pin_state() {
             !d.oob,
             "security (pin_set={pin_set}) drew outside the panel"
         );
-        // Every Security row (Device PIN, FIDO PIN, PIV PIN, Audit log, Backup, Factory
-        // reset) is painted in the rect `hit_security` maps its tap to; the bottom row
-        // (now six) must stay on-panel (the `!oob` check above).
+        // Every Security row (Device PIN, FIDO PIN, PIV PIN, Scramble PIN pad, Audit log,
+        // Backup, Factory reset — `security_row_entry`'s order) is painted in the rect
+        // `hit_security` maps its tap to; the bottom row must stay on-panel (`!oob` above).
         for i in 0..crate::SECURITY_ROWS {
             assert!(
                 d.any_non_bg_in(settings_row_rect(i)),
@@ -2065,40 +2454,85 @@ fn hold_fill_grows_left_to_right_with_a_flat_edge() {
     assert_eq!(d.at(r.x + w - 3, r.y + 2), wash);
 }
 
-/// Regression: `render_pin_dots` must clear the "+" overflow marker and the 10th
-/// dot when `entered` drops. The old per-dot clear was centred on each circle, so
-/// it left the "+" (drawn at x 184) and dot 10's right tail behind on a delete —
-/// a shortened PIN still read as long.
 #[test]
-fn pin_dots_clear_strip_erases_overflow_and_tenth_dot_on_delete() {
+fn hold_fill_repaints_only_the_new_strip_and_matches_one_step() {
+    let r = Rect::new(20, 200, 120, 60);
+    let mut incremental = Rec::new();
+    render_hold_button(&mut incremental, r, "Hold", theme::APPROVE).unwrap();
+    for (previous, next) in [(0, 2), (2, 5), (5, 10)] {
+        render_hold_fill(
+            &mut incremental,
+            r,
+            "Hold",
+            previous,
+            next,
+            10,
+            theme::APPROVE,
+        )
+        .unwrap();
+    }
+
+    let mut one_step = Rec::new();
+    render_hold_button(&mut one_step, r, "Hold", theme::APPROVE).unwrap();
+    render_hold_fill(&mut one_step, r, "Hold", 0, 10, 10, theme::APPROVE).unwrap();
+    assert_eq!(incremental.px, one_step.px);
+
+    incremental.reset_writes();
+    render_hold_fill(&mut incremental, r, "Hold", 4, 5, 10, theme::APPROVE).unwrap();
+    let strip = Rect::new(r.x + 48, r.y, 12, r.h);
+    assert!(incremental.wrote_anything());
+    assert!(!incremental.wrote_outside(strip));
+
+    incremental.reset_writes();
+    render_hold_fill(&mut incremental, r, "Hold", 5, 5, 10, theme::APPROVE).unwrap();
+    assert!(!incremental.wrote_anything());
+}
+
+/// Regression: `render_pin_dots` must clear the "+" overflow marker and the last
+/// dot when `entered` drops. The old per-dot clear was centred on each circle, so
+/// it left the "+" and the last dot's right tail behind on a delete — a shortened
+/// PIN still read as long.
+#[test]
+fn pin_dots_clear_strip_erases_overflow_and_last_dot_on_delete() {
+    use super::pin::{ENTRY_CY, ENTRY_DIA, ENTRY_MAX_SHOWN, ENTRY_STEP, ENTRY_X0};
     use crate::render_pin_dots;
-    // ENTRY_* are private to render/pin.rs; mirror them here so the edge test does
-    // not force a wider re-export. Keep in sync with render/pin.rs.
-    const ENTRY_X0: u16 = 24;
-    const ENTRY_MAX_SHOWN: u16 = 10;
-    const ENTRY_STEP: u16 = 16;
+    // Read out of render/pin.rs, not mirrored: a mirror let `ENTRY_MAX_SHOWN` move
+    // (10 → 12 is enough) with every assertion below still passing and the overflow
+    // branch never taken.
+    let dot_x = |i: usize| (ENTRY_X0 + i as i32 * ENTRY_STEP) as u16;
+    let dot_y = (ENTRY_CY - ENTRY_DIA as i32 / 2) as u16;
 
-    // Dot i is a 12×12 circle at top-left (24 + i·16, 54). The "+" overflow marker
-    // draws to the right of the last dot (x 184..). Use boxes, not point probes, so
-    // the test does not pin a glyph baseline.
-    let dot10 = Rect::new(ENTRY_X0 + 9 * ENTRY_STEP, 54, 12, 12); // i = 9, the 10th dot.
-    let plus = Rect::new(ENTRY_X0 + ENTRY_MAX_SHOWN * ENTRY_STEP, 48, 20, 24);
+    // Dot i is an ENTRY_DIA circle at top-left (dot_x(i), dot_y). The "+" overflow
+    // marker draws in the slot just past the last dot. Boxes, not point probes, so
+    // the test does not pin a glyph baseline; the marker's 20×24 is hand-measured.
+    let last_dot = Rect::new(
+        dot_x(ENTRY_MAX_SHOWN - 1),
+        dot_y,
+        ENTRY_DIA as u16,
+        ENTRY_DIA as u16,
+    );
+    let plus = Rect::new(dot_x(ENTRY_MAX_SHOWN), dot_y - 6, 20, 24);
 
-    // 11 entered → both the 10th dot and the "+" paint; drop to 9 → both erase.
+    // One past the row → both the last dot and the "+" paint; one below it → both
+    // erase. `expected` stays under the second count so it is `entered` that drives
+    // the row, which is the state the regression was in.
+    let over = ENTRY_MAX_SHOWN + 1;
+    let under = ENTRY_MAX_SHOWN - 1;
+    let expected = (ENTRY_MAX_SHOWN - 2) as u8;
     let mut d = Rec::new();
-    render_pin_dots(&mut d, 11, 8, None).unwrap();
+    render_pin_dots(&mut d, over, expected, None).unwrap();
     assert!(
-        d.any_non_bg_in(dot10),
-        "setup: the 10th dot should paint before delete"
+        d.any_non_bg_in(last_dot),
+        "setup: the last dot should paint before delete"
     );
     assert!(
         d.any_non_bg_in(plus),
         "setup: the '+' overflow marker should paint before delete"
     );
-    render_pin_dots(&mut d, 9, 8, None).unwrap();
+    render_pin_dots(&mut d, under, expected, None).unwrap();
     assert!(
-        !d.any_non_bg_in(dot10),
-        "10th dot not erased on delete — stale tail reads as a longer PIN"
+        !d.any_non_bg_in(last_dot),
+        "last dot not erased on delete — stale tail reads as a longer PIN"
     );
     assert!(
         !d.any_non_bg_in(plus),
@@ -2139,3 +2573,69 @@ fn a_truncated_cardholder_value_paints_its_marker() {
     );
     assert!(!cut.oob, "the marker drew outside the panel");
 }
+
+#[test]
+fn a_zero_hold_denominator_draws_the_same_label_without_a_fraction() {
+    let rect = Rect::new(20, 100, 180, 44);
+    let mut previous = None;
+    for (before, now) in [(0, 0), (3, 9), (u16::MAX, u16::MAX)] {
+        let mut target = Rec::new();
+        render_hold_fill(&mut target, rect, "Hold", before, now, 0, theme::APPROVE).unwrap();
+        assert!(target.drew_anything());
+        assert!(!target.oob);
+        if let Some(pixels) = previous {
+            assert_eq!(target.px, pixels);
+        }
+        previous = Some(target.px);
+    }
+}
+
+#[test]
+fn marked_multibyte_labels_stop_at_a_valid_byte_prefix() {
+    let full_label = "\u{2423}".repeat(40);
+    let prefix_label = "\u{2423}".repeat(21);
+    let clip = Rect::new(0, 20, PANEL_W, 40);
+    let budget = u32::from(clip.w) - font::width("...", Role::MonoSmall).unwrap();
+    assert!(font::width(&"\u{2423}".repeat(22), Role::MonoSmall).unwrap() <= budget);
+    let mut full = Rec::new();
+    let mut prefix = Rec::new();
+    for (target, label) in [(&mut full, &full_label), (&mut prefix, &prefix_label)] {
+        text_left_ellipsized_on(
+            target,
+            label,
+            EgPoint::new(0, 40),
+            Role::MonoSmall,
+            theme::TEXT,
+            BG,
+            clip,
+            true,
+        )
+        .unwrap();
+        assert!(!target.oob);
+    }
+    assert_eq!(full.px, prefix.px);
+    assert!(full.drew_anything());
+}
+
+#[test]
+fn an_accent_outline_uses_its_own_tint_and_field_border() {
+    let mut target = Rec::new();
+    let rect = Rect::new(10, 10, 80, 40);
+    outline_button(&mut target, rect, "", theme::ACCENT).unwrap();
+    assert_eq!(
+        target.at(rect.x + rect.w / 2, rect.y + rect.h / 2),
+        theme::TINT_BLUE
+    );
+    assert!(has_color(&target, rect, theme::BORDER_FIELD));
+    assert!(!has_color(&target, rect, theme::DANGER_BORDER));
+    assert!(!target.oob);
+}
+
+#[path = "render_contract_tests.rs"]
+mod contracts;
+
+#[path = "render_geometry_tests.rs"]
+mod geometry;
+
+#[path = "render_hold_tests.rs"]
+mod hold;

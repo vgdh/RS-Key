@@ -15,6 +15,7 @@ use std::path::PathBuf;
 /// encodes. A `FLASH_SIZE` equal to this (with the default `KVMAIN`) writes that
 /// file byte-for-byte.
 const DEFAULT_FLASH_SIZE: u32 = 4 * 1024 * 1024;
+const SMALL_FLASH_SIZE: u32 = 2 * 1024 * 1024;
 
 /// Default KVMAIN — the rsk-fs main partition (creds/keys/DOs) the checked-in
 /// `memory.x` encodes. `KVMAIN` overrides it (shrink it to free code space on a
@@ -28,7 +29,7 @@ const DEFAULT_KVMAIN: u32 = 1408 * 1024;
 const KVCNT_LEN: u32 = 128 * 1024;
 
 /// Smallest code region the flash/KVMAIN split may leave. The shipping image is
-/// ~900 KiB; anything under this can't link, so [`assert_layout_fits`] rejects the
+/// about 1 MiB; anything under this can't link, so [`assert_layout_fits`] rejects the
 /// split here with a fix hint instead of leaving a cryptic linker overflow.
 const MIN_CODE: u32 = 1024 * 1024;
 
@@ -72,6 +73,7 @@ struct BoardConfig {
     display_bl_pwm_slice: Option<u8>,
     display_bl_pwm_channel: Option<u8>,
     display_tp_rst: Option<u8>,
+    display_tp_chip: Option<String>,
     display_wake_pin: Option<u8>,
     display_wake_active_high: Option<bool>,
     display_i2c_freq_hz: Option<u32>,
@@ -115,6 +117,7 @@ fn parse_toml(raw: &str) -> BoardConfig {
         display_bl_pwm_slice: None,
         display_bl_pwm_channel: None,
         display_tp_rst: None,
+        display_tp_chip: None,
         display_wake_pin: None,
         display_wake_active_high: None,
         display_i2c_freq_hz: None,
@@ -215,6 +218,7 @@ fn parse_toml(raw: &str) -> BoardConfig {
                 });
             }
             ("display", "tp_rst") => c.display_tp_rst = Some(u8(v)),
+            ("display", "tp_chip") => c.display_tp_chip = Some(u(v).to_string()),
             ("display", "wake_pin") => c.display_wake_pin = Some(u8(v)),
             ("display", "wake_active_high") => c.display_wake_active_high = Some(b(v)),
             ("display", "i2c_freq_hz") => c.display_i2c_freq_hz = Some(u32(v)),
@@ -231,14 +235,23 @@ fn parse_toml(raw: &str) -> BoardConfig {
 /// out-of-range pin would otherwise reach a register with no pad behind it.
 const MAX_GPIO: u8 = 29;
 
+#[path = "trustzone/build.rs"]
+mod trustzone_build;
+
 fn main() {
+    trustzone_build::validate_stage();
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
     println!("cargo:rerun-if-env-changed=BOARD");
     let board = read_board();
     if let Some(ref b) = board {
         let set = |k: &str, v: &str| {
             if env::var(k).is_err() {
-                unsafe { env::set_var(k, v) }
+                // SAFETY: a build script is single-threaded; nothing reads the
+                // environment concurrently.
+                #[expect(unsafe_code, reason = "edition 2024 makes set_var unsafe")]
+                unsafe {
+                    env::set_var(k, v)
+                };
             }
         };
         if let Some(ref v) = b.vidpid {
@@ -311,14 +324,25 @@ fn main() {
     // for any other FLASH_SIZE or KVMAIN we splice a recomputed MEMORY block
     // (code = usable_flash − KVMAIN − KVCNT) into it and keep the rest verbatim.
     let flash_size = resolve_flash_size();
+    println!("cargo:rustc-check-cfg=cfg(rsk_small_flash)");
+    if flash_size <= SMALL_FLASH_SIZE {
+        println!("cargo:rustc-cfg=rsk_small_flash");
+    }
     let kvmain_len = resolve_kvmain_len();
     assert_layout_fits(flash_size, kvmain_len);
     let template = std::fs::read_to_string("memory.x").expect("read memory.x");
-    let memory_x = if flash_size == DEFAULT_FLASH_SIZE && kvmain_len == DEFAULT_KVMAIN {
+    let mut memory_x = if flash_size == DEFAULT_FLASH_SIZE && kvmain_len == DEFAULT_KVMAIN {
         template
     } else {
         splice_memory_block(&template, flash_size, kvmain_len)
     };
+    println!("cargo:rustc-check-cfg=cfg(rsk_tz_test_delay)");
+    println!("cargo:rerun-if-env-changed=RSK_TZ_TEST_DELAY");
+    if env::var("RSK_TZ_TEST_DELAY").as_deref() == Ok("1") {
+        println!("cargo:rustc-cfg=rsk_tz_test_delay");
+    }
+    let main_start = usable_flash(flash_size) - kvmain_len - KVCNT_LEN;
+    trustzone_build::configure(&out, &mut memory_x, main_start, flash_size);
     File::create(out.join("memory.x"))
         .unwrap()
         .write_all(memory_x.as_bytes())
@@ -329,6 +353,8 @@ fn main() {
     println!("cargo:rustc-env=PK_FLASH_SIZE={flash_size}");
     println!("cargo:rerun-if-env-changed=FLASH_SIZE");
     println!("cargo:rustc-env=PK_KVMAIN_LEN={kvmain_len}");
+    println!("cargo:rustc-env=PK_KVMAIN_START={main_start}");
+    println!("cargo:rustc-env=PK_KVCNT_START={}", main_start + kvmain_len);
     println!("cargo:rerun-if-env-changed=KVMAIN");
 
     let (vid, pid, manufacturer, product) = resolve_identity();
@@ -420,14 +446,12 @@ fn main() {
     );
     println!("cargo:rerun-if-env-changed=WAKE_ACTIVE_HIGH");
 
-    // LED backend (default `ws2812`, the Waveshare RP2350-One). Selected at
-    // compile time so only the chosen driver — and its dependencies (PIO, PWM) —
-    // is built. `gpio` = a plain on/off indicator, `pimoroni` = a 3-pin PWM RGB
-    // (Pimoroni Tiny 2350), `none` = headless.
+    // Boot default for the runtime LED selection. Romu's discrete RGB and
+    // headless builds fix the driver at compile time.
     let led_kind = resolve_led_kind();
     println!("cargo:rustc-cfg=led_kind=\"{led_kind}\"");
     println!(
-        "cargo:rustc-check-cfg=cfg(led_kind, values(\"ws2812\", \"gpio\", \"pimoroni\", \"none\"))"
+        "cargo:rustc-check-cfg=cfg(led_kind, values(\"ws2812\", \"gpio\", \"pimoroni\", \"rgb_gpio\", \"none\"))"
     );
     println!("cargo:rerun-if-env-changed=LED_KIND");
 
@@ -482,11 +506,16 @@ fn main() {
     // under-specifies is dropped here. The knobs below then fall back to the
     // Waveshare RP2350-Touch-LCD defaults.
     let disp_cfg = b.and_then(|b| b.display_cs.map(|_| b));
+    // Half `BUILD_DISPLAY_SYS_CLOCK_HZ`, because the PIO transport spends two
+    // instructions per bit and sets no divider. This fallback mirrors
+    // boards/waveshare-touch-lcd.toml; it kept the pre-PIO 62.5 MHz after that file
+    // moved to 80, which left every display build without an explicit `BOARD=` — the
+    // one check.sh compiles included — asserting itself dead in `PioDisplayTx::new`.
     disp!(
         "PK_DISPLAY_SPI_FREQ_HZ",
         disp_cfg
             .and_then(|b| b.display_spi_freq_hz)
-            .unwrap_or(62_500_000)
+            .unwrap_or(80_000_000)
     );
     disp_pin!(
         "PK_DISPLAY_CS",
@@ -549,6 +578,20 @@ fn main() {
             println!("cargo:rustc-env=PK_DISPLAY_COLOR_ORDER={}", v);
         }
     }
+    // The two Waveshare board revisions share panel wiring but their touch
+    // controllers use different I2C addresses and register maps.
+    {
+        let chip = env::var("DISPLAY_TP_CHIP")
+            .ok()
+            .or_else(|| disp_cfg.and_then(|b| b.display_tp_chip.clone()))
+            .unwrap_or_else(|| "cst328".to_string());
+        match chip.as_str() {
+            "cst328" | "cst3530" => {}
+            other => panic!("DISPLAY_TP_CHIP: {other:?} (want cst328 or cst3530)"),
+        }
+        println!("cargo:rustc-cfg=display_tp=\"{chip}\"");
+        println!("cargo:rustc-check-cfg=cfg(display_tp, values(\"cst328\", \"cst3530\"))");
+    }
 
     // Display knobs flow from `board.toml`/env var into PK_DISPLAY_*; any change
     // lets `env!("PK_DISPLAY_*")` go stale and bake the wrong pins into the
@@ -561,6 +604,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=PK_DISPLAY_BL_PWM_SLICE");
     println!("cargo:rerun-if-env-changed=PK_DISPLAY_BL_PWM_CHANNEL");
     println!("cargo:rerun-if-env-changed=PK_DISPLAY_TP_RST");
+    println!("cargo:rerun-if-env-changed=DISPLAY_TP_CHIP");
     println!("cargo:rerun-if-env-changed=PK_DISPLAY_I2C_FREQ_HZ");
     println!("cargo:rerun-if-env-changed=PK_DISPLAY_INVERT_COLORS");
     println!("cargo:rerun-if-env-changed=PK_DISPLAY_COLOR_ORDER");
@@ -828,8 +872,8 @@ fn resolve_led_kind() -> String {
     let v = raw.trim().to_ascii_lowercase();
     match v.as_str() {
         "" | "ws2812" => "ws2812".into(), // unset / empty → the default backend
-        "gpio" | "pimoroni" | "none" => v,
-        _ => panic!("LED_KIND={raw:?} must be one of: ws2812, gpio, pimoroni, none"),
+        "gpio" | "pimoroni" | "rgb_gpio" | "none" => v,
+        _ => panic!("LED_KIND={raw:?} must be one of: ws2812, gpio, pimoroni, rgb_gpio, none"),
     }
 }
 
@@ -893,7 +937,7 @@ fn resolve_xosc_delay_mult() -> u32 {
 /// Resolve the full USB identity `(VID, PID, manufacturer, product)`.
 ///
 /// `VIDPID=<preset>` picks a named VID/PID pair; the default `RSKey` is this
-/// project's own pid.codes identity (`0x1209:0x0001`). `USB_VID` / `USB_PID`
+/// project's own pid.codes identity (`0x1209:0xF1D2`). `USB_VID` / `USB_PID`
 /// (`0xHHHH` or decimal) override either half, and `USB_MANUFACTURER` /
 /// `USB_PRODUCT` override the descriptor strings.
 ///
@@ -913,7 +957,7 @@ fn resolve_identity() -> (u16, u16, String, String) {
     let preset = env::var("VIDPID").unwrap_or_else(|_| "RSKey".into());
     let (mut vid, mut pid) = match preset.as_str() {
         // This project's own pid.codes identity — the default.
-        "RSKey" => (0x1209, 0x0001),
+        "RSKey" => (0x1209, 0xF1D2),
         // Vendor-mimicking interop presets (opt-in; local interop only, never
         // distributed). Only the Yubico VID also swaps the descriptor strings.
         "NitroHSM" => (0x20A0, 0x4230),

@@ -23,6 +23,7 @@ fn dev() -> Device<'static> {
         serial_hash: &[0x44; 32],
         serial_id: &[1, 2, 3, 4, 5, 6, 7, 8],
         otp_key: None,
+        latched: false,
     }
 }
 
@@ -33,7 +34,7 @@ fn setup() -> (Fs<RamStorage>, Session) {
     (fs, Session::new())
 }
 
-fn admin(fs: &mut Fs<RamStorage>, sess: &mut Session) {
+fn admin<S: Storage>(fs: &mut Fs<S>, sess: &mut Session) {
     assert_eq!(
         verify(
             &dev(),
@@ -82,6 +83,98 @@ fn algo_attr_redirects_to_priv_storage() {
     assert_eq!(put_data(&mut fs, &sess, EF_ALGO_SIG, &attr), Sw::OK);
     assert!(fs.has_data(EF_ALGO_PRIV1));
     assert!(!fs.has_data(EF_ALGO_SIG));
+}
+
+#[test]
+fn changing_algo_attr_invalidates_the_key_pair() {
+    let (mut fs, mut sess) = setup();
+    admin(&mut fs, &mut sess);
+    let p256 = [0x13, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
+    let ed25519 = [0x16, 0x2B, 0x06, 0x01, 0x04, 0x01, 0xDA, 0x47, 0x0F, 0x01];
+    assert_eq!(put_data(&mut fs, &sess, EF_ALGO_SIG, &p256), Sw::OK);
+    fs.put(EF_PK_SIG.get(), &[0xAA; 16]).unwrap();
+    fs.put(EF_PB_SIG, &[0xBB; 16]).unwrap();
+
+    assert_eq!(put_data(&mut fs, &sess, EF_ALGO_SIG, &p256), Sw::OK);
+    assert!(fs.has_data(EF_PK_SIG.get()));
+    assert!(fs.has_data(EF_PB_SIG));
+
+    assert_eq!(put_data(&mut fs, &sess, EF_ALGO_SIG, &ed25519), Sw::OK);
+    assert!(!fs.has_data(EF_PK_SIG.get()));
+    assert!(!fs.has_data(EF_PB_SIG));
+}
+
+/// What a YubiKey 5.8.0 does with an RSA attribute: any exponent length from 17
+/// bits (65537's) is taken and stored as 17; 16 bits, a sixth byte other than the
+/// standard import format, or a value that is not six bytes long is `6A80`.
+#[test]
+fn rsa_attributes_take_any_exponent_length_from_17_bits_and_store_17() {
+    let (mut fs, mut sess) = setup();
+    admin(&mut fs, &mut sess);
+    for e_bits in [[0x00, 0x11], [0x00, 0x18], [0x00, 0x20], [0x01, 0x00]] {
+        let attr = [ALGO_RSA, 0x0C, 0x00, e_bits[0], e_bits[1], 0x00];
+        assert_eq!(
+            put_data(&mut fs, &sess, EF_ALGO_SIG, &attr),
+            Sw::OK,
+            "{attr:02x?}"
+        );
+        let mut stored = [0u8; 8];
+        let n = fs.read(EF_ALGO_PRIV1, &mut stored).unwrap();
+        assert_eq!(&stored[..n], &[ALGO_RSA, 0x0C, 0x00, 0x00, 0x11, 0x00]);
+    }
+    for attr in [
+        &[ALGO_RSA, 0x08, 0x00, 0x00, 0x10, 0x00][..],
+        &[ALGO_RSA, 0x08, 0x00, 0x00, 0x11, 0x01],
+        &[ALGO_RSA, 0x08, 0x00, 0x00, 0x11, 0x03],
+        &[ALGO_RSA, 0x08, 0x00, 0x00, 0x11],
+        &[ALGO_RSA, 0x08, 0x00, 0x00, 0x11, 0x00, 0x00],
+    ] {
+        assert_eq!(
+            put_data(&mut fs, &sess, EF_ALGO_SIG, attr),
+            Sw::WRONG_DATA,
+            "{attr:02x?}"
+        );
+    }
+}
+
+/// The key stays when only the exponent length differs — the stored value does not
+/// change — and goes when the size does, as on a YubiKey 5.8.0. An attribute an
+/// older build stored as sent (e length 32) counts as the same one.
+#[test]
+fn another_exponent_length_keeps_the_key_and_another_size_retires_it() {
+    let (mut fs, mut sess) = setup();
+    admin(&mut fs, &mut sess);
+    fs.put(EF_ALGO_PRIV1, &[ALGO_RSA, 0x08, 0x00, 0x00, 0x20, 0x00])
+        .unwrap();
+    fs.put(EF_PK_SIG.get(), &[0xAA; 16]).unwrap();
+    fs.put(EF_PB_SIG, &[0xBB; 16]).unwrap();
+
+    for e_bits in [0x11, 0x20] {
+        let attr = [ALGO_RSA, 0x08, 0x00, 0x00, e_bits, 0x00];
+        assert_eq!(put_data(&mut fs, &sess, EF_ALGO_SIG, &attr), Sw::OK);
+        assert!(
+            fs.has_data(EF_PK_SIG.get()),
+            "e length {e_bits:#04x} retired the key"
+        );
+        assert!(fs.has_data(EF_PB_SIG));
+    }
+    let rsa3k = [ALGO_RSA, 0x0C, 0x00, 0x00, 0x11, 0x00];
+    assert_eq!(put_data(&mut fs, &sess, EF_ALGO_SIG, &rsa3k), Sw::OK);
+    assert!(!fs.has_data(EF_PK_SIG.get()));
+    assert!(!fs.has_data(EF_PB_SIG));
+}
+
+/// Only C1/C2/C3 are attributes: a six-byte value that happens to read as RSA is
+/// stored as sent anywhere else.
+#[test]
+fn a_value_shaped_like_an_rsa_attribute_is_stored_as_sent_elsewhere() {
+    let (mut fs, mut sess) = setup();
+    admin(&mut fs, &mut sess);
+    let value = [ALGO_RSA, 0x08, 0x00, 0x00, 0x20, 0x00];
+    assert_eq!(put_data(&mut fs, &sess, EF_LOGIN_DATA, &value), Sw::OK);
+    let mut stored = [0u8; 8];
+    let n = fs.read(EF_LOGIN_DATA, &mut stored).unwrap();
+    assert_eq!(&stored[..n], &value);
 }
 
 #[test]
@@ -246,4 +339,133 @@ fn put_aes_key_is_pw3_gated_on_a_direct_call() {
     );
     admin(&mut fs, &mut sess);
     assert_eq!(put_aes_key(&dev(), &mut fs, &sess, &key), Sw::OK);
+}
+
+fn user(fs: &mut Fs<RamStorage>, sess: &mut Session) {
+    for mode in [PW1_MODE81, PW1_MODE82] {
+        assert_eq!(
+            verify(&dev(), fs, sess, &mut CountRng(0), 0x00, mode, PW1_DEFAULT),
+            Sw::OK
+        );
+    }
+}
+
+#[test]
+fn the_pw_status_byte_refuses_a_user_status() {
+    // Co-refutation found this one: `put_pw_status`'s own PW3 gate could be
+    // removed with every test still green, because the only session the file
+    // ever offered it was a VIRGIN one — which the dispatch's `write_authorized`
+    // refuses anyway. A defence in depth nothing distinguishes from its
+    // neighbour is a defence nothing measures, so this presents the case the
+    // outer gate does not cover: PW1 and PW2 up, PW3 down.
+    //
+    // It matters because C4 is the one-shot flag's only writer: a user status
+    // that could clear it would sign for ever on a single PW1 VERIFY — the rule
+    // `the_one_shot_pw_status_spends_pw1_at_the_signature` pins, taken from
+    // underneath rather than through the door it watches.
+    let (mut fs, mut sess) = setup();
+    user(&mut fs, &mut sess);
+    assert!(sess.has_pw1 && sess.has_pw2 && !sess.has_pw3);
+    assert_eq!(
+        put_pw_status(&mut fs, &sess, &[0x00]),
+        Sw::SECURITY_STATUS_NOT_SATISFIED
+    );
+    let mut pw = [0u8; 7];
+    let n = fs.read(EF_PW_PRIV, &mut pw).unwrap();
+    assert_eq!(pw[..n][0], 0x01, "the flag moved on a user status");
+    admin(&mut fs, &mut sess);
+    assert_eq!(put_pw_status(&mut fs, &sess, &[0x00]), Sw::OK);
+}
+
+/// Refines `RSKeyAppletPolicies!AttributeChangeInvalidatesTheKey` — SEC-POL-003.
+/// The invalidation is guarded by a read of the stored attribute and a probe of
+/// the key slot, and `Fs` answers the same "absent" for a record that is not there
+/// and for one the flash could not serve — so a faulted probe let the attribute
+/// move out from under a key that stayed. Aimed at the PRIVATE fid the attribute
+/// is stored under (`algo_tag_to_priv`), not the wire tag: 0xC1 is P1P2, never a
+/// record, so a fault there reaches nothing.
+#[test]
+fn a_faulted_probe_does_not_skip_the_attribute_invalidation() {
+    let (backend, medium) = rsk_fs::storage::faults::ProbeStuck::new();
+    let mut fs = Fs::new(backend);
+    fs.scan();
+    scan_files(&dev(), &mut fs, &mut CountRng(0)).unwrap();
+    let mut sess = Session::new();
+    admin(&mut fs, &mut sess);
+    let p256 = [0x13, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
+    let stored = algo_tag_to_priv(EF_ALGO_SIG);
+
+    // Each arm is one unreadable record, and each would let the same write through:
+    // an unreadable attribute resolves to DEFAULT_ALGO, which is what the host is
+    // writing, so the change reads as a no-op; an unreadable key slot reads as
+    // already empty, so there is nothing to retire.
+    for aim in [stored, EF_PK_SIG.get()] {
+        assert_eq!(put_data(&mut fs, &sess, EF_ALGO_SIG, &p256), Sw::OK);
+        fs.put(EF_PK_SIG.get(), &[0xAA; 16]).unwrap();
+        medium.stick(Some(aim));
+        assert_eq!(
+            put_data(&mut fs, &sess, EF_ALGO_SIG, DEFAULT_ALGO),
+            Sw::MEMORY_FAILURE,
+            "a faulted {aim:#06x} probe let the attribute change past the invalidation"
+        );
+        medium.stick(None);
+        assert_eq!(
+            medium.value(stored).as_deref(),
+            Some(&p256[..]),
+            "a refusal may not leave the attribute changed"
+        );
+        assert!(fs.has_data(EF_PK_SIG.get()), "nor the key half-retired");
+    }
+
+    // The invalidation itself still runs when every probe answers.
+    assert_eq!(put_data(&mut fs, &sess, EF_ALGO_SIG, DEFAULT_ALGO), Sw::OK);
+    assert!(!fs.has_data(EF_PK_SIG.get()));
+}
+
+/// The invalidation retires the public half of the slot as well as the sealed key,
+/// and it probes that half with its own `try_has_data`. The key probe three lines
+/// above catches a persistent fault first, so a test aimed at the key slot never
+/// runs this guard — which is how it came to be held by nothing. Aimed at
+/// `EF_PB_SIG` directly: the key is retired (correctly, the attribute did change)
+/// and then the public half must survive rather than be read as already gone.
+#[test]
+fn a_faulted_public_slot_probe_does_not_skip_its_retirement() {
+    let (backend, medium) = rsk_fs::storage::faults::ProbeStuck::new();
+    let mut fs = Fs::new(backend);
+    fs.scan();
+    scan_files(&dev(), &mut fs, &mut CountRng(0)).unwrap();
+    let mut sess = Session::new();
+    admin(&mut fs, &mut sess);
+    let p256 = [0x13, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
+    assert_eq!(put_data(&mut fs, &sess, EF_ALGO_SIG, &p256), Sw::OK);
+    fs.put(EF_PK_SIG.get(), &[0xAA; 16]).unwrap();
+    fs.put(EF_PB_SIG, &[0xBB; 16]).unwrap();
+
+    medium.stick(Some(EF_PB_SIG));
+    let sw = put_data(&mut fs, &sess, EF_ALGO_SIG, DEFAULT_ALGO);
+    medium.stick(None);
+    assert!(
+        fs.has_data(EF_PB_SIG),
+        "a faulted probe left the public half standing over a retired key"
+    );
+    assert_eq!(
+        sw,
+        Sw::MEMORY_FAILURE,
+        "an invalidation that could not read the half it retires must refuse"
+    );
+
+    // With every probe answering, the retirement completes.
+    assert_eq!(put_data(&mut fs, &sess, EF_ALGO_SIG, DEFAULT_ALGO), Sw::OK);
+    assert!(!fs.has_data(EF_PB_SIG));
+}
+
+#[test]
+fn a_missing_pw_status_is_not_recreated_by_an_authenticated_update() {
+    let (mut fs, mut sess) = setup();
+    admin(&mut fs, &mut sess);
+    fs.delete(EF_PW_PRIV).unwrap();
+    let generation = fs.write_gen();
+    assert_eq!(put_pw_status(&mut fs, &sess, &[1]), Sw::REFERENCE_NOT_FOUND);
+    assert_eq!(fs.write_gen(), generation);
+    assert!(sess.has_pw3);
 }

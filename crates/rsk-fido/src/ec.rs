@@ -12,21 +12,25 @@ use alloc::boxed::Box;
 use minicbor::Encoder;
 use minicbor::encode::{Error as CborError, Write};
 use p256::FieldBytes;
-use p256::ecdsa::SigningKey;
+use rsk_secret::Secret;
 use zeroize::Zeroize;
 
 use crate::Rng;
 use crate::consts::{
-    ALG_EDDSA, ALG_ES256, ALG_ES256K, ALG_ES384, ALG_ES512, ALG_MLDSA44, ALG_MLDSA65,
-    CURVE_ED25519, CURVE_MLDSA44, CURVE_MLDSA65, CURVE_P256, CURVE_P256K1, CURVE_P384, CURVE_P521,
+    ALG_EDDSA, ALG_ES256, ALG_ES256K, ALG_ES384, ALG_ES512, ALG_MLDSA44, ALG_MLDSA65, ALG_MLDSA87,
+    CURVE_ED25519, CURVE_MLDSA44, CURVE_MLDSA65, CURVE_MLDSA87, CURVE_P256, CURVE_P256K1,
+    CURVE_P384, CURVE_P521,
 };
 use crate::cose::{cose_key_akp, cose_key_ec2_var, cose_key_okp_var};
 
 /// Maximum DER-encoded P-256 ECDSA signature length.
 pub const MAX_DER_SIG: usize = 72;
-/// Max signature length across all credential schemes — an ML-DSA-65
-/// signature; ML-DSA-44 is 2420 and the EC curves top out at 141 (P-521 DER).
-pub const MAX_SIG_LEN: usize = rsk_crypto::MLDSA65_SIG_LEN; // 3309
+/// Max signature length across all credential schemes — an ML-DSA-87
+/// signature; ML-DSA-65 is 3309, ML-DSA-44 is 2420 and the EC curves top out at
+/// 141 (P-521 DER). Load-bearing: `MlDsa*::sign` refuses a short `out`, so a
+/// stale value here makes the widest scheme's signing path fold to a silent
+/// `Ok(0)` at compile time rather than fail loudly.
+pub const MAX_SIG_LEN: usize = rsk_crypto::MLDSA87_SIG_LEN; // 4627
 /// Bytes the key-derivation ratchet must produce — a P-521 scalar is 66 bytes
 /// (the ML-DSA-44 seed needs only the first 32).
 pub const RATCHET_LEN: usize = 66;
@@ -76,9 +80,9 @@ fn sign_k256_comb(d: &k256::Scalar, msg: &[u8], out: &mut [u8]) -> usize {
     b.len()
 }
 
-/// A P-256 signing keypair derived from a 32-byte scalar.
+/// A P-256 signing scalar with public-point derivation on demand.
 pub struct P256Key {
-    signing: SigningKey,
+    scalar: Secret<p256::NonZeroScalar>,
 }
 
 impl P256Key {
@@ -86,27 +90,26 @@ impl P256Key {
     /// ratchet output). Returns `None` if the scalar is out of range `[1, n)` —
     /// the caller treats that as a derivation failure.
     pub fn from_scalar(scalar: &[u8; 32]) -> Option<Self> {
-        let fb = FieldBytes::from(*scalar);
-        SigningKey::from_bytes(&fb)
+        let fb = Secret::new(FieldBytes::from(*scalar));
+        p256::SecretKey::from_bytes(fb.expose())
             .ok()
-            .map(|signing| Self { signing })
+            .map(|key| Self {
+                scalar: Secret::new(key.to_nonzero_scalar()),
+            })
     }
 
     /// Uncompressed public point as `(x, y)`, each 32 bytes — the COSE key coords.
     pub fn public_xy(&self) -> ([u8; 32], [u8; 32]) {
-        let pt = self.signing.verifying_key().to_sec1_point(false);
-        let mut x = [0u8; 32];
-        let mut y = [0u8; 32];
-        x.copy_from_slice(pt.x().expect("uncompressed point has x"));
-        y.copy_from_slice(pt.y().expect("uncompressed point has y"));
-        (x, y)
+        use p256::elliptic_curve::point::AffineCoordinates;
+        let point = rsk_ec::comb_mul_p256(self.scalar.expose()).to_affine();
+        (point.x().into(), point.y().into())
     }
 
     /// Deterministic ECDSA-SHA256 over `msg`, DER-encoded into `out`; returns the
     /// signature length. `out` must hold at least [`MAX_DER_SIG`] bytes. Signs via the
     /// fixed-base comb (`sign_p256_comb`) — byte-identical to the crate's signer.
     pub fn sign_der(&self, msg: &[u8], out: &mut [u8]) -> usize {
-        sign_p256_comb(self.signing.as_nonzero_scalar(), msg, out)
+        sign_p256_comb(self.scalar.expose(), msg, out)
     }
 }
 
@@ -123,7 +126,7 @@ pub enum CredKey {
     P521(p521::NonZeroScalar),
     K256(k256::NonZeroScalar),
     Ed25519(ed25519_dalek::SigningKey),
-    // ML-DSA-44's ~13 KB expanded key (the in-tree `rsk-mldsa`, which streams the
+    // ML-DSA-44's ~16.5 KB expanded key (the in-tree `rsk-mldsa`, which streams the
     // matrix A so signing fits the RP2350 stack). HEAP-BOXED, not inline: signing
     // (`getAssertion`) nearly fills the RP2350's ~222 KiB worker stack on its own,
     // so the key inline on that frame tipped it into overflow → a hard wedge
@@ -133,33 +136,44 @@ pub enum CredKey {
     MlDsa44(Box<rsk_crypto::MlDsa44>),
     // ML-DSA-65's ~23 KB expanded key, same crate and boxing rationale as -44.
     MlDsa65(Box<rsk_crypto::MlDsa65>),
+    /// ML-DSA-87 (COSE −50) — same boxing rationale as [`CredKey::MlDsa44`].
+    MlDsa87(Box<rsk_crypto::MlDsa87>),
 }
 
-// The bare Weierstrass scalars need explicit zeroize (`NonZeroScalar` has no `Drop`);
-// Ed25519's `SigningKey` and the boxed ML-DSA keys zeroize themselves.
+// The bare Weierstrass scalars need explicit zeroize (`NonZeroScalar` has no `Drop`).
+// Every variant is named: a new scheme does not compile until its wipe is decided.
 impl Drop for CredKey {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a CredKey's drop is its wipe: the Weierstrass NonZeroScalars have no Drop of their own"
+    )]
     fn drop(&mut self) {
         match self {
             Self::P256(s) => s.zeroize(),
             Self::P384(s) => s.zeroize(),
             Self::P521(s) => s.zeroize(),
             Self::K256(s) => s.zeroize(),
-            _ => {}
+            // Ed25519's `SigningKey` wipes itself (ed25519-dalek's `zeroize` feature),
+            // and so does rsk-mldsa's expanded key, which dropping its `Box` drops.
+            Self::Ed25519(_) | Self::MlDsa44(_) | Self::MlDsa65(_) | Self::MlDsa87(_) => {}
         }
+        #[cfg(test)]
+        tests::observe_drop(self);
     }
 }
 
 /// Build a boxed ML-DSA-44 credential key from the ratchet seed. `#[inline(never)]`
-/// is load-bearing: `MlDsa44::from_seed` has a ~100 KiB matrix-expansion frame, and
+/// is load-bearing: `MlDsa44::expand` has a 31-52 KiB matrix-expansion frame, and
 /// folding it into [`CredKey::from_raw`] would size that function's frame for the
 /// lattice worst case on EVERY curve — a P-256 getAssertion would then reserve
-/// ~100 KiB it never uses and overflow the worker stack (a hard, replug-only wedge).
+/// that much for nothing (at ~100 KiB it overflowed the worker stack: a replug wedge).
 #[inline(never)]
 fn mldsa44_from_raw(raw: &[u8]) -> Option<CredKey> {
-    let mut xi = [0u8; 32];
-    xi.copy_from_slice(raw.get(..32)?);
-    let key = Box::new(rsk_crypto::MlDsa44::from_seed(&xi));
-    xi.zeroize();
+    let mut xi = Secret::<[u8; 32]>::zeroed();
+    xi.expose_mut().copy_from_slice(raw.get(..32)?);
+    let mut key = Box::new(rsk_crypto::MlDsa44::zeroed());
+    key.expand(xi.expose());
+    xi.wipe();
     Some(CredKey::MlDsa44(key))
 }
 
@@ -167,11 +181,24 @@ fn mldsa44_from_raw(raw: &[u8]) -> Option<CredKey> {
 /// stack-isolation rationale as [`mldsa44_from_raw`].
 #[inline(never)]
 fn mldsa65_from_raw(raw: &[u8]) -> Option<CredKey> {
-    let mut xi = [0u8; 32];
-    xi.copy_from_slice(raw.get(..32)?);
-    let key = Box::new(rsk_crypto::MlDsa65::from_seed(&xi));
-    xi.zeroize();
+    let mut xi = Secret::<[u8; 32]>::zeroed();
+    xi.expose_mut().copy_from_slice(raw.get(..32)?);
+    let mut key = Box::new(rsk_crypto::MlDsa65::zeroed());
+    key.expand(xi.expose());
+    xi.wipe();
     Some(CredKey::MlDsa65(key))
+}
+
+/// Boxed ML-DSA-87 credential key from the ratchet seed — same
+/// stack-isolation rationale as [`mldsa44_from_raw`].
+#[inline(never)]
+fn mldsa87_from_raw(raw: &[u8]) -> Option<CredKey> {
+    let mut xi = Secret::<[u8; 32]>::zeroed();
+    xi.expose_mut().copy_from_slice(raw.get(..32)?);
+    let mut key = Box::new(rsk_crypto::MlDsa87::zeroed());
+    key.expand(xi.expose());
+    xi.wipe();
+    Some(CredKey::MlDsa87(key))
 }
 
 /// Hedged FIPS 204 ML-DSA-44 signing (32 fresh RNG bytes per signature), kept
@@ -180,20 +207,30 @@ fn mldsa65_from_raw(raw: &[u8]) -> Option<CredKey> {
 /// — which every EC assertion pays.
 #[inline(never)]
 fn mldsa44_sign<R: Rng>(k: &rsk_crypto::MlDsa44, msg: &[u8], rng: &mut R, out: &mut [u8]) -> usize {
-    let mut rnd = [0u8; 32];
-    rng.fill(&mut rnd);
-    let n = k.sign(msg, &rnd, out).unwrap_or(0);
-    rnd.zeroize();
+    let mut rnd = Secret::<[u8; 32]>::zeroed();
+    rng.fill(rnd.expose_mut());
+    let n = k.sign(msg, rnd.expose(), out).unwrap_or(0);
+    rnd.wipe();
     n
 }
 
 /// ML-DSA-65 counterpart of [`mldsa44_sign`].
 #[inline(never)]
 fn mldsa65_sign<R: Rng>(k: &rsk_crypto::MlDsa65, msg: &[u8], rng: &mut R, out: &mut [u8]) -> usize {
-    let mut rnd = [0u8; 32];
-    rng.fill(&mut rnd);
-    let n = k.sign(msg, &rnd, out).unwrap_or(0);
-    rnd.zeroize();
+    let mut rnd = Secret::<[u8; 32]>::zeroed();
+    rng.fill(rnd.expose_mut());
+    let n = k.sign(msg, rnd.expose(), out).unwrap_or(0);
+    rnd.wipe();
+    n
+}
+
+/// ML-DSA-87 counterpart of [`mldsa44_sign`].
+#[inline(never)]
+fn mldsa87_sign<R: Rng>(k: &rsk_crypto::MlDsa87, msg: &[u8], rng: &mut R, out: &mut [u8]) -> usize {
+    let mut rnd = Secret::<[u8; 32]>::zeroed();
+    rng.fill(rnd.expose_mut());
+    let n = k.sign(msg, rnd.expose(), out).unwrap_or(0);
+    rnd.wipe();
     n
 }
 
@@ -206,54 +243,55 @@ impl CredKey {
         match curve {
             c if c == CURVE_P256 as i64 => {
                 use p256::elliptic_curve::PrimeField;
-                let mut fb = p256::FieldBytes::try_from(raw.get(..32)?).ok()?;
-                let scalar = Option::<p256::Scalar>::from(p256::Scalar::from_repr(fb));
-                fb.zeroize();
+                let mut fb = Secret::new(p256::FieldBytes::try_from(raw.get(..32)?).ok()?);
+                let scalar = Option::<p256::Scalar>::from(p256::Scalar::from_repr(*fb.expose()));
+                fb.wipe();
                 Some(Self::P256(Option::from(p256::NonZeroScalar::new(scalar?))?))
             }
             c if c == CURVE_P384 as i64 => {
                 use p384::elliptic_curve::PrimeField;
-                let mut fb = p384::FieldBytes::try_from(raw.get(..48)?).ok()?;
-                let scalar = Option::<p384::Scalar>::from(p384::Scalar::from_repr(fb));
-                fb.zeroize();
+                let mut fb = Secret::new(p384::FieldBytes::try_from(raw.get(..48)?).ok()?);
+                let scalar = Option::<p384::Scalar>::from(p384::Scalar::from_repr(*fb.expose()));
+                fb.wipe();
                 Some(Self::P384(Option::from(p384::NonZeroScalar::new(scalar?))?))
             }
             c if c == CURVE_P521 as i64 => {
                 use p521::elliptic_curve::PrimeField;
-                let mut buf = [0u8; 66];
-                buf.copy_from_slice(raw.get(..66)?);
-                buf[0] >>= 7; // a P-521 scalar is 521 bits: keep only the top byte's bit
-                let mut fb = p521::FieldBytes::try_from(&buf[..]).ok()?;
-                buf.zeroize();
-                let scalar = Option::<p521::Scalar>::from(p521::Scalar::from_repr(fb));
-                fb.zeroize();
+                let mut buf = Secret::<[u8; 66]>::zeroed();
+                buf.expose_mut().copy_from_slice(raw.get(..66)?);
+                buf.expose_mut()[0] >>= 7; // a P-521 scalar is 521 bits: keep only the top byte's bit
+                let mut fb = Secret::new(p521::FieldBytes::try_from(&buf.expose()[..]).ok()?);
+                buf.wipe();
+                let scalar = Option::<p521::Scalar>::from(p521::Scalar::from_repr(*fb.expose()));
+                fb.wipe();
                 Some(Self::P521(Option::from(p521::NonZeroScalar::new(scalar?))?))
             }
             c if c == CURVE_P256K1 as i64 => {
                 use k256::elliptic_curve::PrimeField;
-                let mut fb = k256::FieldBytes::try_from(raw.get(..32)?).ok()?;
-                let scalar = Option::<k256::Scalar>::from(k256::Scalar::from_repr(fb));
-                fb.zeroize();
+                let mut fb = Secret::new(k256::FieldBytes::try_from(raw.get(..32)?).ok()?);
+                let scalar = Option::<k256::Scalar>::from(k256::Scalar::from_repr(*fb.expose()));
+                fb.wipe();
                 Some(Self::K256(Option::from(k256::NonZeroScalar::new(scalar?))?))
             }
             c if c == CURVE_ED25519 as i64 => {
                 // The 32-byte seed is hashed to the scalar internally; the
                 // top-byte mask (Ed25519 is a 255-bit field) is part of the
                 // credential derivation — changing it changes existing keys.
-                let mut seed = [0u8; 32];
-                seed.copy_from_slice(raw.get(..32)?);
-                seed[0] >>= 1;
-                let key = ed25519_dalek::SigningKey::from_bytes(&seed);
-                seed.zeroize();
+                let mut seed = Secret::<[u8; 32]>::zeroed();
+                seed.expose_mut().copy_from_slice(raw.get(..32)?);
+                seed.expose_mut()[0] >>= 1;
+                let key = ed25519_dalek::SigningKey::from_bytes(seed.expose());
+                seed.wipe();
                 Some(Self::Ed25519(key))
             }
-            // The lattice keygen (`from_seed`) has a ~100 KiB matrix-expansion
+            // The lattice keygen (`expand`) has a 31-52 KiB matrix-expansion
             // frame; keep it behind an `#[inline(never)]` call so it is NOT folded
             // into `from_raw`'s own frame, which would otherwise reserve that
-            // ~100 KiB on EVERY credential — even a P-256 getAssertion — and
+            // much on EVERY credential — even a P-256 getAssertion — and
             // overflow the worker stack. See [`mldsa44_from_raw`].
             c if c == CURVE_MLDSA44 as i64 => mldsa44_from_raw(raw),
             c if c == CURVE_MLDSA65 as i64 => mldsa65_from_raw(raw),
+            c if c == CURVE_MLDSA87 as i64 => mldsa87_from_raw(raw),
             _ => None,
         }
     }
@@ -268,6 +306,7 @@ impl CredKey {
             Self::Ed25519(_) => ALG_EDDSA,
             Self::MlDsa44(_) => ALG_MLDSA44,
             Self::MlDsa65(_) => ALG_MLDSA65,
+            Self::MlDsa87(_) => ALG_MLDSA87,
         }
     }
 
@@ -308,6 +347,7 @@ impl CredKey {
             // not folded into this function's frame (paid by every EC assertion).
             Self::MlDsa44(k) => mldsa44_sign(k, msg, rng, out),
             Self::MlDsa65(k) => mldsa65_sign(k, msg, rng, out),
+            Self::MlDsa87(k) => mldsa87_sign(k, msg, rng, out),
         }
     }
 
@@ -350,6 +390,7 @@ impl CredKey {
             }
             Self::MlDsa44(k) => cose_key_akp(enc, alg, &k.public_key()),
             Self::MlDsa65(k) => cose_key_akp(enc, alg, &k.public_key()),
+            Self::MlDsa87(k) => cose_key_akp(enc, alg, &k.public_key()),
         }
     }
 
@@ -406,7 +447,7 @@ impl CredKey {
                 )
             }
             Self::Ed25519(k) => put(&k.verifying_key().to_bytes(), out),
-            Self::MlDsa44(_) | Self::MlDsa65(_) => None,
+            Self::MlDsa44(_) | Self::MlDsa65(_) | Self::MlDsa87(_) => None,
         }
     }
 }

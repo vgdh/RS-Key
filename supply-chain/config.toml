@@ -233,7 +233,7 @@ version = "1.2.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.crypto-bigint]]
-version = "0.7.5"
+version = "0.7.10"
 criteria = "safe-to-deploy"
 
 [[exemptions.crypto-common]]
@@ -249,7 +249,7 @@ version = "0.9.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.ctutils]]
-version = "0.4.2"
+version = "0.4.7"
 criteria = "safe-to-deploy"
 
 [[exemptions.curve25519-dalek]]
@@ -796,10 +796,6 @@ criteria = "safe-to-deploy"
 version = "0.3.0"
 criteria = "safe-to-deploy"
 
-[[exemptions.rsa]]
-version = "0.9.10"
-criteria = "safe-to-deploy"
-
 [[exemptions.rustc_version]]
 version = "0.2.3"
 criteria = "safe-to-deploy"
@@ -881,7 +877,7 @@ version = "0.3.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.spin]]
-version = "0.9.8"
+version = "0.9.9"
 criteria = "safe-to-deploy"
 
 [[exemptions.spki]]

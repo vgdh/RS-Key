@@ -4,7 +4,7 @@
 """Assert every whole-tree row still selects the whole tree.
 
 The host rows used to name their crates: one 24-crate `-p` roster written out
-nine times across `scripts/check.sh` (five rows), `docs/testing.md`,
+nine times across `scripts/check.sh` (five rows), `assurance/reports/testing-evidence.md`,
 `.github/workflows/deep-checks.yml` (the nightly `llvm-cov` row and the header
 quoting it) and `nix/checks.nix` (generated from a list, so invisible to a
 `git grep`). Nothing tied any copy to `Cargo.toml`, and three had rotted in
@@ -15,9 +15,9 @@ lines of text, misdiagnosing ordinary edits on the way. That is how a guard
 comes to be deleted.
 
 There is no roster now. Every one of those rows says
-`--workspace --exclude firmware --exclude rsk-wipe`, which is the same set by
-construction: those two are the only `[workspace] members` outside `crates/`,
-and the only two that are thumbv8m-only. Measured equivalent to the roster it
+`--workspace --exclude firmware --exclude firmware-ns --exclude rsk-wipe`, which is the same set by
+construction: those three are the only `[workspace] members` outside `crates/`,
+and the only three that are thumbv8m-only. Measured equivalent to the roster it
 replaces on all four verbs — identical `cargo test` binaries, byte-identical
 `llvm-cov` totals (85.02 % line), rc 0 from clippy, and the same 24 `rsk_*`
 directories out of rustdoc.
@@ -30,7 +30,7 @@ to run less than it says while staying green:
 * a crate under `crates/` is not a member, so `--workspace` cannot see it. The
   same seam as before, and now the only place a crate hides from every row at
   once;
-* an exclude is dropped, a third is added, or its operand is generated so no
+* an exclude is dropped, another is added, or its operand is generated so no
   reader can resolve it. The third exclude is the rotted roster in modern
   spelling: nothing fails, the row just measures less. Held over the whole
   checkout rather than a list of files, because the ninth copy was invisible to
@@ -49,16 +49,16 @@ to run less than it says while staying green:
 
 Limits, so the row is not read as more than it is. It compares flags, not what
 a row does: deleting the coverage row's `--fail-under-lines` leaves it
-selecting all 24 crates against no floor. "Executes" means "in a `run:`, not
-commented out", so `if: false` on that step is a correct selection over a job
-that asserts nothing — open on the Kani row too, so it is a class of its own
-and not this file's to close alone. A verb is owed one whole-tree row per file
-rather than a count, so *deleting* one of the three rustdoc permutations
-outright is caught by nothing here — narrowing it is the rule above's catch,
-losing it is not. And a selection whose verb is a substitution (`cargo "$1"`,
-five rows folded into one helper) counts for every verb its file owes, because
-nothing here resolves a shell variable — after such a refactor, deleting one of
-its callers is invisible too.
+selecting every crate under `crates/` against no floor. "Executes" means "in a
+`run:`, not commented out", so `if: false` on that step is a correct selection
+over a job that asserts nothing — open on the Kani row too, so it is a class of
+its own and not this file's to close alone. A verb is owed one whole-tree row
+per file rather than a count, so *deleting* one of the three rustdoc
+permutations outright is caught by nothing here — narrowing it is the rule
+above's catch, losing it is not. And a selection whose verb is a substitution
+(`cargo "$1"`, five rows folded into one helper) counts for every verb its file
+owes, because nothing here resolves a shell variable — after such a refactor,
+deleting one of its callers is invisible too.
 """
 
 import collections
@@ -71,7 +71,7 @@ import gate_lines
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 CHECK = pathlib.Path("scripts/check.sh")
-DOCS = pathlib.Path("docs/testing.md")
+DOCS = pathlib.Path("assurance/reports/testing-evidence.md")
 WORKFLOW = pathlib.Path(".github/workflows/deep-checks.yml")
 FLAKE = pathlib.Path("nix/checks.nix")
 #: Derived, not spelled out, so renaming either file cannot silently disarm the
@@ -79,10 +79,10 @@ FLAKE = pathlib.Path("nix/checks.nix")
 SELF = pathlib.Path(__file__).resolve().relative_to(ROOT)
 TESTS = SELF.with_name(f"test_{SELF.stem}.py")
 
-#: The whole of what a host row may skip, and why it is exactly two: they are
-#: the only `[workspace] members` outside `crates/`, and both are thumbv8m-only.
+#: The whole of what a host row may skip, and why it is exactly three: they are
+#: the only `[workspace] members` outside `crates/`, and all are thumbv8m-only.
 #: Checked against the manifest below, so this cannot be the next stale list.
-EXCLUDED = frozenset({"firmware", "rsk-wipe"})
+EXCLUDED = frozenset({"firmware", "firmware-ns", "rsk-wipe"})
 
 
 def shell(text):
@@ -129,14 +129,30 @@ QUOTING = frozenset({SELF, TESTS})
 #: the message guaranteed to be read as a false alarm.
 CARGO = gate_lines.invocation((r"[\w-]+", r"""["']?[$@{%]\S*"""))
 LITERAL = re.compile(r"[\w-]+")
+#: The one spelling this file's oracle is written in. Not in `gate_lines` with
+#: the rest: that module answers WHICH packages a command selects, and `--all`
+#: selects the same set as `--workspace` — this is a demand that the documented
+#: spelling be the one on the row.
 WORKSPACE = re.compile(r"(?<![\w-])--workspace(?![\w-])")
-EXCLUDE = re.compile(r"(?<![\w-])--exclude[=\s]+([\w-]+)(?![\w-])")
-#: The same flag with an operand a substitution fills in, so no reader can
-#: resolve it from the flag alone. A sigil, not "anything but a name", so that
-#: prose writing `--exclude …` stays prose.
-EXCLUDE_GENERATED = re.compile(r"""(?<![\w-])--exclude[=\s]+["']?[$@{%]""")
+#: `--exclude`, in both the readable and the generated form, from the one place
+#: that answers what a command selects. They were written here first and
+#: `matrix_gate` then needed the same two: a second copy is the drift
+#: `gate_lines` exists to stop, and this pair is where it would have started.
+EXCLUDE = gate_lines.EXCLUDE
+EXCLUDE_GENERATED = gate_lines.EXCLUDE_GENERATED
 #: `cargo kani`'s list is `kani_gate.py`'s: it names the crates carrying a
 #: `#[kani::proof]`, which is a claim about the harnesses, not about the tree.
+#: Demanding `--workspace` with the excludes of a Kani row would be the wrong
+#: oracle — that row selects the proof-carrying subset on purpose — so the verb
+#: is handed over rather than judged here. A hand-over is only worth what the
+#: other guard reads, and for the whole life of this line it read the workflows
+#: and assurance/reports/testing-evidence.md and not this file: a `cargo kani … -p …` row in
+#: `scripts/check.sh` was skipped here, unseen there, and both printed `ok` over
+#: the one thing both of them exist to forbid. Naming `scripts/check.sh` over
+#: there closed that file and left the same hand-off open on the next one: a
+#: roster in `nix/checks.nix` — which THIS file has read since the day it was
+#: written — was still green under both. `kani_gate.sources` walks the checkout
+#: now, so the verb goes to a reader that covers every file this one does.
 OTHER_GUARDS = ("kani",)
 #: What a row says when its list is deliberately not the tree. In the comment
 #: half of the line, so it is a shell comment wherever it is written.

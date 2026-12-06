@@ -57,6 +57,19 @@ reach the binary, and demanding a bump for a crate README is the false alarm tha
 gets a guard deleted. Every other `.toml` there — the board knobs — is compared
 as parsed TOML like a manifest, so a comment edit is not a build input either.
 
+A cfg-gated **file** is excused; a cfg-gated **region** inside an ordinary file is
+not, and that is a limitation rather than an oversight. Only the attribute line
+itself is excused, so `#[cfg(kani)] pub const EF_META: u16 = 0x0017;` costs a bump
+for a constant the image cannot reach (it did, at 0x0994). Region parsing was
+measured before being refused: over the last 250 commits the line filter fires on
+51, and on **1** of those every deciding line sits inside a `cfg(test|kani)`
+region — the 0x0994 commit itself. Closing it means a Rust cfg-expression
+evaluator and item-extent finder in Python, whose own failure direction is to
+excuse a line that ships, which is the direction this file must not be wrong in.
+So it is left wrong the safe way round at a measured 1-in-51, and pinned as given
+up by `test_bcd_gate.py`'s `..._region_is_not_excused` rather than left to be
+rediscovered.
+
 Which files are cfg-gated is read out of the module graph, not off a name
 pattern: a crate root's `#[cfg(test)] mod tests;` carries no `#[path]`, and
 `tests.rs` then declares `put_tests`, `increasing_tests` … with no `cfg` of their
@@ -72,7 +85,7 @@ the rule does not miss.
 
 ## The paths
 
-`firmware/` and `crates/` — all 24 crates reach a shipped firmware flavour
+`firmware/` and `crates/` — every crate reaches a shipped firmware flavour
 (`rsk-ui`, `rsk-bip39`, `rsk-slip39` and `mipidsi` only the `display` one, which
 is shipped too), so there is no host-only crate to carve out. Cargo's own
 non-lib targets (`crates/*/tests|benches|examples/`) are excluded: cargo never
@@ -92,7 +105,7 @@ A surviving line is one that can change the emitted image, and `bcdDevice` is a
 *build* counter — CHANGELOG.md's own words. Bumping for a behaviour-neutral
 refactor that still moves the binary is correct, not noise, and costs one hex
 digit. So there is no env var and no skip list: a floor the environment can lower
-is not a ratchet (`scripts/fuzz-coverage.sh:39-41`). If this guard is ever *wrong*
+is not a ratchet (`scripts/fuzz-coverage.sh:47-49`). If this guard is ever *wrong*
 about reachability, fix the reachability rule here where the fix is reviewable.
 
 ## The counter only goes up
@@ -116,11 +129,14 @@ least six were prose-only (diagrams, naming, tightening), which is exactly the
 class no mechanical rule can tell from a wire change.
 """
 
+import difflib
 import pathlib
 import re
 import subprocess
 import sys
 import tomllib
+
+import gate_lines
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 MAIN = pathlib.Path("firmware/src/main.rs")
@@ -188,6 +204,9 @@ NO_STD = re.compile(r"^#!\[\s*no_std\s*\]$")
 #: line itself emits nothing either way, and the code it gates is judged on its
 #: own lines.
 CFG_TEST = re.compile(r"#!?\[\s*cfg(?:_attr)?\s*\([^)]*\b(?:test|kani)\b")
+# Ordinary builds expand this exact coverage-only spelling to #[inline].
+# Comparing that expansion keeps the attribute and any accompanying code edits.
+COVERAGE_INLINE = re.compile(r"(?m)^([ \t]*)#\[cfg_attr\(not\(coverage\), inline\)\](?=[ \t]*$)")
 PATH_ATTR = re.compile(r'#\s*!?\[\s*path\s*=\s*"([^"]+)"\s*\]')
 #: `const _: () = …` — an anonymous const item, evaluated at compile time and
 #: emitting no code. Anchored at both ends (rustfmt keeps one item per line), so
@@ -244,15 +263,28 @@ def bump_commit(root):
     `-G` yields candidates: it also matches a commit that only moved the line,
     and taking the first one blindly would let a reformat of `main.rs` reset the
     base and wave a whole span of firmware changes through. Each candidate is
-    confirmed against its parent, so a mover is skipped rather than trusted.
+    confirmed against its parents, so a mover is skipped rather than trusted.
+
+    A merge is a candidate through its first-parent diff (`-G` lists none
+    otherwise, and a line that landed by a merge read the side line's last bump
+    as the base), and a bump only when its value is none of its parents': a merge
+    that keeps the side line's number built a new image under an old one.
     """
-    listing = git(root, "log", "--format=%H", "-G", RELEASE_TEXT, "--", str(MAIN), missing_ok=True)
+    listing = git(
+        root, "log", "--format=%H", "--diff-merges=first-parent", "--no-patch",
+        "-G", RELEASE_TEXT, "--", str(MAIN), missing_ok=True,
+    )
     for sha in listing.split():
         now = release(read(root, sha, MAIN))
-        before = release(read(root, f"{sha}^", MAIN))
-        if now is not None and now != before:
-            return sha, now, before
+        befores = [release(read(root, p, MAIN)) for p in parents(root, sha)]
+        if now is not None and now not in befores:
+            return sha, now, max((b for b in befores if b is not None), default=None)
     return None, None, None
+
+
+def parents(root, sha):
+    """Every parent of `sha`: none for a first commit, two for a merge."""
+    return git(root, "rev-list", "--parents", "-n", "1", sha).split()[1:]
 
 
 def parent(root, sha):
@@ -312,8 +344,15 @@ def sources(root, rev, unit):
 
 def declarations(text):
     """(module name, `#[path]` operand or None, cfg-gated) per `mod x;` in `text`."""
-    held = []
+    held, depth = [], 0
     for line in text.splitlines():
+        if depth > 0:
+            # rustfmt breaks a long attribute over lines — the `#[allow(…)]` the
+            # host-bytes deny puts on each test module — and read one line at a
+            # time it ended the run, dropping the `#[cfg(test)]` above it.
+            held[-1] += "\n" + line
+            depth += line.count("[") - line.count("]")
+            continue
         found = MOD_DECL.match(line)
         if found:
             attrs = "\n".join(held)
@@ -322,6 +361,7 @@ def declarations(text):
             held = []
         elif ATTRIBUTE.match(line):
             held.append(line)
+            depth = line.count("[") - line.count("]")
         else:
             # A blank line ends the run too: an attribute is attached to the item
             # it touches, and treating a gap as transparent let a file-level
@@ -403,6 +443,14 @@ def manifest(text, rel):
     return {name: value for name, value in parsed.items() if name in MANIFEST_TABLES}
 
 
+def ordinary_inline(text):
+    """Expand the known coverage-only attribute outside comments and literals."""
+    matches = list(COVERAGE_INLINE.finditer(gate_lines.rust_code(text)))
+    for found in reversed(matches):
+        text = text[:found.start()] + found.group(1) + "#[inline]" + text[found.end():]
+    return text
+
+
 def changed_lines(root, base, rel, untracked):
     """Added and removed lines for one file, blank-line changes dropped.
 
@@ -414,9 +462,17 @@ def changed_lines(root, base, rel, untracked):
     if rel in untracked:
         yield from read(root, None, rel).splitlines()
         return
-    diff = git(
-        root, "diff", "--ignore-blank-lines", "-U0", base, "--", rel, missing_ok=True
-    )
+    before, after = read(root, base, rel), read(root, None, rel)
+    ordinary_before = ordinary_inline(before)
+    ordinary_after = ordinary_inline(after)
+    if before != ordinary_before or after != ordinary_after:
+        diff = "\n".join(difflib.unified_diff(
+            ordinary_before.splitlines(), ordinary_after.splitlines(), n=0,
+        ))
+    else:
+        diff = git(
+            root, "diff", "--ignore-blank-lines", "-U0", base, "--", rel, missing_ok=True
+        )
     for line in diff.splitlines():
         if line[:1] in "+-" and not line.startswith(("+++", "---")):
             yield line[1:]
@@ -488,6 +544,31 @@ def image_changes(root, base):
     return hits
 
 
+def names_release(root, span, value):
+    """Whether a line the CHANGELOG *gained* over `span` records `value` as the bump.
+
+    The ADDED lines only. The file is append-only history, so a value some older
+    entry already names is not this bump's entry, and the `--name-only` test this
+    backs cannot tell an entry for THIS bump from an unrelated edit in the same
+    span — which is how 0x09BE, 0x09BF and 0x09C0 each shipped with the row
+    printing `ok` and no record anywhere of what the build carries.
+
+    The word and the value must share ONE line, which is how all 60-odd entries
+    spell it (`**bcdDevice → 0x09B0.**`). A bare hex anywhere in the added text is
+    NOT the record: this file discusses hex constantly, and the first cut of this
+    rule was satisfied by a sentence about the rule itself — measured, the row
+    printed `ok` over an entry whose own bcd line said `the manager will fill this
+    in`. Case-insensitive (`0x010a` and `0x010A` are one build) and bounded on the
+    right, so `0x09C1` is not satisfied by an entry that says `0x09C10`.
+    """
+    want = re.compile(rf"bcddevice.*0x{value:04x}(?![0-9a-f])")
+    diff = git(root, "diff", "--unified=0", span, "--", str(CHANGELOG))
+    return any(
+        line.startswith("+") and not line.startswith("+++") and want.search(line.lower())
+        for line in diff.splitlines()
+    )
+
+
 def audit(root):  # noqa: C901 — one clause per failure mode, each named
     """(problems, one-line summary) for how this checkout tracks its counter."""
     root = pathlib.Path(root)
@@ -534,6 +615,14 @@ def audit(root):  # noqa: C901 — one clause per failure mode, each named
         problems.append(
             f"{CHANGELOG} has not moved since {span}: a bump is a released"
             " behaviour change and owes an [Unreleased] entry"
+        )
+    elif not names_release(root, span, now):
+        problems.append(
+            f"{CHANGELOG} moved since {span} but no line it ADDS reads"
+            f" `bcdDevice … 0x{now:04X}`: that a file moved is not that this bump"
+            " was written down, and every neighbouring entry spells it that way."
+            " Three builds shipped with the row green and no record of what they"
+            " carry"
         )
     where = "the working tree" if tree_bumps else base[:8]
     debt = f"; carried from {LANDED_OVER[1]}: {len(carried)} files" if carried else ""

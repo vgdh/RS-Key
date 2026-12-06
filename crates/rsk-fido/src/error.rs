@@ -40,6 +40,7 @@ pub enum CtapError {
     PuatRequired = 0x36,           // CTAP2_ERR_PUAT_REQUIRED (PIN required)
     PinPolicyViolation = 0x37,     // CTAP2_ERR_PIN_POLICY_VIOLATION
     RequestTooLarge = 0x39,        // CTAP2_ERR_REQUEST_TOO_LARGE
+    UpRequired = 0x3b,             // CTAP2_ERR_UP_REQUIRED
     UvBlocked = 0x3c,              // CTAP2_ERR_UV_BLOCKED (built-in UV retries exhausted)
     IntegrityFailure = 0x3d,       // CTAP2_ERR_INTEGRITY_FAILURE (large-blob hash)
     InvalidSubcommand = 0x3e,      // CTAP2_ERR_INVALID_SUBCOMMAND (config vendor id)
@@ -49,6 +50,10 @@ pub enum CtapError {
 }
 
 impl CtapError {
+    /// Past the fuse latch the fused key did not read: nothing opens or seals, so
+    /// the command refuses, as `rsk_sdk::Sw::FUSED_KEY_UNREAD` does over CCID.
+    pub const FUSED_KEY_UNREAD: CtapError = CtapError::Other;
+
     /// The status byte for this error.
     pub fn as_u8(self) -> u8 {
         self as u8

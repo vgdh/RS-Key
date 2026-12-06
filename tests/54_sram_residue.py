@@ -26,7 +26,7 @@ outright rather than confirming the scrub:
 `control` separates them from the flashed ELF alone, with no key generated. It
 reads a window of `.text` first, which both proves picoboot reads work at all and
 authenticates the ELF against the image actually running. Then it reads `.data` —
-RAM-resident asm (`bignum_*`, `IncrementalSieve::step`) plus the `SMALL_PRIMES`
+RAM-resident code (RSA arithmetic, `IncrementalSieve::step`) plus the `SMALL_PRIMES`
 table, moved to RAM by c9a74ef, immutable after boot and known byte-for-byte from
 the file. If those come back, the dump is device SRAM, proven a priori and by the
 same mechanism (a known byte string at a known address) the residue hunt uses. If
@@ -52,11 +52,11 @@ is nothing left in it to recover. That is a property of this silicon and boot
 configuration, not of the firmware; re-run it when either changes.
 
 Should a configuration ever keep SRAM, `residue` is what measures the scrub, and
-it takes two runs. No scrub reaches the stack today, so the shipping build is
-already the "before": it must show `present` first, and only that licenses reading
-a later `absent` as the fix working rather than as a dump that read nothing. A
-single `absent` run proves nothing; that is the mistake this file exists to stop
-repeating.
+it takes two runs. Core0's dead stack is zeroed after every request now
+(`firmware/src/sweep.rs`), so the "before" is a build without that sweep: it must
+show `present` first, and only that licenses reading a later `absent` as the fix
+working rather than as a dump that read nothing. A single `absent` run proves
+nothing; that is the mistake this file exists to stop repeating.
 
 Both subcommands leave the board in BOOTSEL — reflash it afterwards. They need a
 finger on the button (or a no-touch board) and picotool on PATH. `residue` also
@@ -70,6 +70,7 @@ import os
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 from collections import namedtuple
 
@@ -496,13 +497,28 @@ def cmd_residue(args):
     print("\nThe board is in BOOTSEL — reflash it before using it again.")
 
 
-def main():
+def make_dump_path(given):
+    """The caller's `--dump`, or a fresh 0700 directory outside the checkout.
+
+    Never a relative default: this file is a 520 KiB image of live RAM, and on a
+    configuration that keeps SRAM it holds an unwrapped key. A bare `sram.bin`
+    put it — and the `.text`/`.pattern`/`.back` windows derived from it — in
+    whatever directory the run started from, which for the recorded runs was the
+    repository root, one `git add -A` from a public push. Left behind on purpose:
+    the dump is the run's evidence, and the path is printed for the transcript.
+    """
+    return given or os.path.join(tempfile.mkdtemp(prefix="rs-key-sram-"), "sram.bin")
+
+
+def parse_args(argv):
+    """The parsed command line. Split from `main` so the defaults are assertable."""
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     # On a shared parent these would have to precede the subcommand, which reads
     # backwards for a one-shot test script; give both subparsers their own.
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--elf", default=DEFAULT_ELF, help="the FLASHED firmware ELF")
-    common.add_argument("--dump", default="sram.bin", help="where to write the SRAM image")
+    common.add_argument("--dump", help="where to write the SRAM image "
+                                       "(default: a fresh private temp directory)")
     sub = ap.add_subparsers(dest="mode", required=True)
     sub.add_parser("control", parents=[common],
                    help="can this board's SRAM be read back at all?")
@@ -510,7 +526,12 @@ def main():
                          help="is a private factor left in it?")
     res.add_argument("--expect", choices=["present", "absent"], default="absent",
                      help="what this build should show; the exit code follows it")
-    args = ap.parse_args()
+    return ap.parse_args(argv)
+
+
+def main():
+    args = parse_args(sys.argv[1:])
+    args.dump = make_dump_path(args.dump)
     (cmd_control if args.mode == "control" else cmd_residue)(args)
 
 

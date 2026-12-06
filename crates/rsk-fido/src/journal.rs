@@ -25,17 +25,19 @@
 //! folds the whole window for privacy) stays attested in aggregate.
 //!
 //! There is no wall clock: entries carry the boot-relative uptime, and the
-//! first entry of every power cycle is an [`EV_BOOT`], so ordering is total
-//! (`seq`) and boot boundaries are explicit. Appends never fail their caller —
+//! first new host entry of a power cycle is preceded by [`EV_BOOT`]. Coalesced
+//! repeats can cross that boundary without opening a new cycle in the log.
+//! Appends never fail their caller —
 //! an authentication must not break because the log could not be written.
 
 use minicbor::Encoder;
 use minicbor::encode::write::Cursor;
-use zeroize::Zeroize;
+use rsk_secret::Secret;
 
 use rsk_crypto::mac::hkdf_sha256;
 use rsk_crypto::{Device, sha256};
 use rsk_fs::{Fs, Storage};
+use rsk_sdk::error::Result as FsResult;
 
 use crate::consts::{AUDIT_RING_SLOTS, EF_AUDIT_ENABLED, EF_AUDIT_META, EF_AUDIT_RING};
 use crate::ec::{MAX_DER_SIG, P256Key};
@@ -71,6 +73,10 @@ pub const EV_CONFIG_WRITE: u8 = 0x15;
 /// aux: 1 = journalling turned on, 0 = turned off (the off entry is the last one
 /// written, recorded before the flag flips, so the trail shows when it stopped).
 pub const EV_AUDIT_CFG: u8 = 0x16;
+/// aux = how many RP ids the vendor-facilitated enterprise-attestation list now
+/// holds; `0` is the clear. Its own event, not [`EV_CFG_EA`]: enabling EA and
+/// naming who gets type 1 are separate admin acts, and a log that merges them lies.
+pub const EV_CFG_EA_RPIDS: u8 = 0x17;
 
 /// Entry: `seq(4 LE) ‖ uptime_ms(4 LE) ‖ event(1) ‖ aux(1) ‖ detail(8) ‖ repeats(2 LE)`.
 pub const ENTRY_LEN: usize = 20;
@@ -114,9 +120,15 @@ fn chain(h: &[u8; 32], entry: &[u8; ENTRY_LEN]) -> [u8; 32] {
     sha256(&buf)
 }
 
-fn load_meta<S: Storage>(dev: &Device, fs: &mut Fs<S>) -> Meta {
+/// The ring state, or `Err` when the medium could not answer for `EF_AUDIT_META`.
+///
+/// The absent arm is *genesis* — the state of a journal that has never been written
+/// — so `Fs::read`'s collapse let one faulted probe rewind the ring to slot 0, and
+/// `put_meta` persisted that: ten entries left the live window and the head then
+/// covered an empty log while looking freshly initialised.
+fn load_meta<S: Storage>(dev: &Device, fs: &mut Fs<S>) -> FsResult<Meta> {
     let mut buf = [0u8; META_LEN];
-    if let Some(META_LEN) = fs.read(EF_AUDIT_META, &mut buf)
+    if let Some(META_LEN) = fs.try_read(EF_AUDIT_META, &mut buf)?
         && buf[0] == META_VER
     {
         let seq_next = u32::from_le_bytes(buf[1..5].try_into().unwrap());
@@ -127,18 +139,18 @@ fn load_meta<S: Storage>(dev: &Device, fs: &mut Fs<S>) -> Meta {
         // rather than let the vendor_read / fold walk overrun its fixed
         // AUDIT_RING_SLOTS-entry buffer.
         if seq_next.wrapping_sub(start) <= AUDIT_RING_SLOTS {
-            return Meta {
+            return Ok(Meta {
                 seq_next,
                 start,
                 epoch: buf[9..].try_into().unwrap(),
-            };
+            });
         }
     }
-    Meta {
+    Ok(Meta {
         seq_next: 0,
         start: 0,
         epoch: genesis(dev),
-    }
+    })
 }
 
 fn put_meta<S: Storage>(fs: &mut Fs<S>, m: &Meta) -> Result<(), ()> {
@@ -154,10 +166,15 @@ fn slot_fid(seq: u32) -> u16 {
     EF_AUDIT_RING + (seq % AUDIT_RING_SLOTS) as u16
 }
 
-fn read_slot<S: Storage>(fs: &mut Fs<S>, seq: u32, out: &mut [u8; ENTRY_LEN]) -> Option<()> {
-    match fs.read(slot_fid(seq), out) {
-        Some(ENTRY_LEN) => Some(()),
-        _ => None,
+/// `Ok(true)` the entry was read, `Ok(false)` the slot holds no entry, `Err` the
+/// medium could not answer. The two `Ok` arms are the same skip for a *reader*; at
+/// an eviction or a fold they are not, and that is what the `Err` keeps apart — an
+/// entry dropped from the chain without being folded into the epoch leaves a head
+/// that still verifies over the shortened history.
+fn read_slot<S: Storage>(fs: &mut Fs<S>, seq: u32, out: &mut [u8; ENTRY_LEN]) -> FsResult<bool> {
+    match fs.try_read(slot_fid(seq), out)? {
+        Some(ENTRY_LEN) => Ok(true),
+        _ => Ok(false),
     }
 }
 
@@ -203,7 +220,7 @@ pub fn append<S: Storage, R: Rng>(ctx: &mut Ctx<S, R>, ev: u8, aux: u8, detail: 
     let _ = raw_append(&ctx.dev, ctx.fs, ctx.now_ms, ev, aux, detail);
 }
 
-/// Append a device-config write, coalescing a *run* of them into one ring entry.
+/// Append a device-config write, coalescing repeats into a live ring entry.
 ///
 /// [`EV_CONFIG_WRITE`] is one of the journalled events a silent host can drive on
 /// demand — the write is ungated on the default build — so 128 of them would evict
@@ -218,8 +235,7 @@ pub fn append_config_write<S: Storage, R: Rng>(ctx: &mut Ctx<S, R>, target: u8) 
     if !is_enabled(ctx.fs) {
         return; // off: write no flash at all, not even a bump of a stale entry
     }
-    // Never coalesce across a power cycle — that would swallow this cycle's EV_BOOT.
-    if ctx.state.audit_boot_logged && coalesce_config_write(ctx, target) {
+    if coalesce_config_write(ctx, target) {
         return;
     }
     append(ctx, EV_CONFIG_WRITE, target, &[0, 0, target_bit(target)]);
@@ -232,23 +248,27 @@ fn target_bit(target: u8) -> u8 {
     1u8.checked_shl(target as u32).unwrap_or(0x80)
 }
 
-/// Fold one more config write into the newest ring entry when that entry is itself
-/// an [`EV_CONFIG_WRITE`]: bump its saturating repeat count and OR in the target
+/// Fold one more config write into the newest live [`EV_CONFIG_WRITE`] entry:
+/// bump its saturating repeat count and OR in the target
 /// bit. `false` when there is no such entry — or its slot could not be rewritten —
 /// leaving the caller to append a fresh one.
 fn coalesce_config_write<S: Storage, R: Rng>(ctx: &mut Ctx<S, R>, target: u8) -> bool {
-    let m = load_meta(&ctx.dev, ctx.fs);
-    if m.seq_next == m.start {
+    // A probe the medium could not serve declines the coalesce, which sends the
+    // caller to `append` — and that path refuses outright rather than guessing.
+    let Ok(m) = load_meta(&ctx.dev, ctx.fs) else {
         return false;
-    }
-    let seq = m.seq_next.wrapping_sub(1);
+    };
     let mut e = [0u8; ENTRY_LEN];
-    if read_slot(ctx.fs, seq, &mut e).is_none() || e[8] != EV_CONFIG_WRITE {
-        return false;
+    let mut seq = m.seq_next;
+    while seq != m.start {
+        seq = seq.wrapping_sub(1);
+        if read_slot(ctx.fs, seq, &mut e) == Ok(true) && e[8] == EV_CONFIG_WRITE {
+            bump_repeats(&mut e, CW_REPEATS_AT);
+            e[CW_TARGETS_AT] |= target_bit(target);
+            return ctx.fs.put(slot_fid(seq), &e).is_ok();
+        }
     }
-    bump_repeats(&mut e, CW_REPEATS_AT);
-    e[CW_TARGETS_AT] |= target_bit(target);
-    ctx.fs.put(slot_fid(seq), &e).is_ok()
+    false
 }
 
 /// Append an event a silent host can drive on demand, coalescing repeats into a ring
@@ -265,8 +285,7 @@ pub fn append_run<S: Storage, R: Rng>(ctx: &mut Ctx<S, R>, ev: u8, aux: u8, deta
     if !is_enabled(ctx.fs) {
         return; // off: write no flash at all, not even a bump of a stale entry
     }
-    // Never coalesce across a power cycle — that would swallow this cycle's EV_BOOT.
-    if ctx.state.audit_boot_logged && coalesce_run(ctx, ev) {
+    if coalesce_run(ctx, ev) {
         return;
     }
     append(ctx, ev, aux, detail);
@@ -276,12 +295,14 @@ pub fn append_run<S: Storage, R: Rng>(ctx: &mut Ctx<S, R>, ev: u8, aux: u8, deta
 /// `false` when the window holds none — or its slot could not be rewritten — leaving
 /// the caller to append a fresh one.
 fn coalesce_run<S: Storage, R: Rng>(ctx: &mut Ctx<S, R>, ev: u8) -> bool {
-    let m = load_meta(&ctx.dev, ctx.fs);
+    let Ok(m) = load_meta(&ctx.dev, ctx.fs) else {
+        return false; // as in `coalesce_config_write`: decline, don't guess
+    };
     let mut e = [0u8; ENTRY_LEN];
     let mut seq = m.seq_next;
     while seq != m.start {
         seq = seq.wrapping_sub(1);
-        if read_slot(ctx.fs, seq, &mut e).is_some() && e[8] == ev {
+        if read_slot(ctx.fs, seq, &mut e) == Ok(true) && e[8] == ev {
             bump_repeats(&mut e, RUN_REPEATS_AT);
             return ctx.fs.put(slot_fid(seq), &e).is_ok();
         }
@@ -303,12 +324,14 @@ fn raw_append<S: Storage>(
     aux: u8,
     detail: &[u8],
 ) -> Result<(), ()> {
-    let mut m = load_meta(dev, fs);
+    let mut m = load_meta(dev, fs).map_err(|_| ())?;
     if m.seq_next.wrapping_sub(m.start) >= AUDIT_RING_SLOTS {
         // Full: fold the oldest entry into the epoch and commit that *before*
         // its slot is reused — see the module docs for the power-cut argument.
+        // A slot the medium could not read refuses the append: evicting it
+        // unfolded is the one loss the chain exists to make impossible.
         let mut e = [0u8; ENTRY_LEN];
-        if read_slot(fs, m.start, &mut e).is_some() {
+        if read_slot(fs, m.start, &mut e).map_err(|_| ())? {
             m.epoch = chain(&m.epoch, &e);
         }
         m.start = m.start.wrapping_add(1);
@@ -342,11 +365,17 @@ pub fn append_local<S: Storage>(dev: &Device, fs: &mut Fs<S>, now_ms: u64, ev: u
 /// `authenticatorReset` so a handed-over device keeps chain continuity without
 /// leaking where it has been.
 pub fn fold_and_scrub<S: Storage, R: Rng>(ctx: &mut Ctx<S, R>) {
-    let mut m = load_meta(&ctx.dev, ctx.fs);
+    let Ok(mut m) = load_meta(&ctx.dev, ctx.fs) else {
+        return; // keep the slots — the same rule as a failed `put_meta` below
+    };
     let mut e = [0u8; ENTRY_LEN];
     while m.start != m.seq_next {
-        if read_slot(ctx.fs, m.start, &mut e).is_some() {
-            m.epoch = chain(&m.epoch, &e);
+        match read_slot(ctx.fs, m.start, &mut e) {
+            Ok(true) => m.epoch = chain(&m.epoch, &e),
+            Ok(false) => {}
+            // Scrubbing past an entry the epoch never absorbed is exactly the
+            // silent chain break; leave the whole window alone instead.
+            Err(_) => return,
         }
         m.start = m.start.wrapping_add(1);
     }
@@ -359,18 +388,20 @@ pub fn fold_and_scrub<S: Storage, R: Rng>(ctx: &mut Ctx<S, R>) {
 }
 
 /// The current chain head: the epoch folded through the live window.
-pub fn chain_head<S: Storage>(dev: &Device, fs: &mut Fs<S>) -> ([u8; 32], Meta) {
-    let m = load_meta(dev, fs);
+pub fn chain_head<S: Storage>(dev: &Device, fs: &mut Fs<S>) -> FsResult<([u8; 32], Meta)> {
+    let m = load_meta(dev, fs)?;
     let mut h = m.epoch;
     let mut e = [0u8; ENTRY_LEN];
     let mut seq = m.start;
     while seq != m.seq_next {
-        if read_slot(fs, seq, &mut e).is_some() {
+        // `?`, not a skip: this head gets SIGNED, and one silently omitted entry
+        // is an attestation over a history the device does not hold.
+        if read_slot(fs, seq, &mut e)? {
             h = chain(&h, &e);
         }
         seq = seq.wrapping_add(1);
     }
-    (h, m)
+    Ok((h, m))
 }
 
 /// A decoded journal entry for the read-only on-device audit log. The host export
@@ -392,13 +423,18 @@ pub fn for_each_event<S: Storage, F: FnMut(&EventView) -> bool>(
     fs: &mut Fs<S>,
     mut f: F,
 ) -> u32 {
-    let m = load_meta(dev, fs);
+    // The one reader that keeps the collapse: it writes nothing, signs nothing and
+    // opens no gate, and its caller is a display screen with no error state to paint.
+    // A faulted `EF_AUDIT_META` therefore still renders as an empty log.
+    let Ok(m) = load_meta(dev, fs) else {
+        return 0;
+    };
     let total = m.seq_next.wrapping_sub(m.start);
     let mut seq = m.seq_next;
     let mut e = [0u8; ENTRY_LEN];
     while seq != m.start {
         seq = seq.wrapping_sub(1);
-        if read_slot(fs, seq, &mut e).is_some() {
+        if read_slot(fs, seq, &mut e) == Ok(true) {
             let view = EventView {
                 uptime_ms: u32::from_le_bytes(e[4..8].try_into().unwrap()),
                 event: e[8],
@@ -418,18 +454,18 @@ pub fn attestation_key(devk: &[u8; 32], serial_hash: &[u8]) -> Option<P256Key> {
     const INFO_TAG: &[u8] = b"RSK audit attestation v1";
     let mut info = [0u8; 25];
     info[..INFO_TAG.len()].copy_from_slice(INFO_TAG);
-    let mut scalar = [0u8; 32];
+    let mut scalar = Secret::<[u8; 32]>::zeroed();
     for i in 0u8..8 {
         info[INFO_TAG.len()] = i;
-        if hkdf_sha256(serial_hash, devk, &info, &mut scalar).is_err() {
+        if hkdf_sha256(serial_hash, devk, &info, scalar.expose_mut()).is_err() {
             return None;
         }
-        if let Some(k) = P256Key::from_scalar(&scalar) {
-            scalar.zeroize();
+        if let Some(k) = P256Key::from_scalar(scalar.expose()) {
+            scalar.wipe();
             return Some(k);
         }
     }
-    scalar.zeroize();
+    scalar.wipe();
     None
 }
 
@@ -437,13 +473,15 @@ pub fn attestation_key(devk: &[u8; 32], serial_hash: &[u8]) -> Option<P256Key> {
 /// `{1: start, 2: seq_next, 3: epoch, 4: entries}`. The host recomputes
 /// `fold(epoch, entries)` and matches it against a checkpoint head.
 pub fn vendor_read<S: Storage, R: Rng>(ctx: &mut Ctx<S, R>, out: &mut [u8]) -> CtapResult {
-    let m = load_meta(&ctx.dev, ctx.fs);
+    // The host folds this window and matches it against a checkpoint head, so an
+    // export the medium could not fill is a wrong verdict either way it lands.
+    let m = load_meta(&ctx.dev, ctx.fs).map_err(|_| CtapError::Other)?;
     let mut entries = [0u8; AUDIT_RING_SLOTS as usize * ENTRY_LEN];
     let mut len = 0usize;
     let mut e = [0u8; ENTRY_LEN];
     let mut seq = m.start;
     while seq != m.seq_next {
-        if read_slot(ctx.fs, seq, &mut e).is_some() {
+        if read_slot(ctx.fs, seq, &mut e).map_err(|_| CtapError::Other)? {
             entries[len..len + ENTRY_LEN].copy_from_slice(&e);
             len += ENTRY_LEN;
         }
@@ -476,14 +514,16 @@ pub fn vendor_checkpoint<S: Storage, R: Rng>(
         return Err(CtapError::InvalidParameter);
     }
     // Fetched here rather than held: the DEVK is unrotatable, and this is the one
-    // command that wants it. Zeroize before the `?` so a failed derivation still
-    // wipes the copy.
-    let mut devk =
-        ctx.state.devk_source.ok_or(CtapError::NotAllowed)?().ok_or(CtapError::NotAllowed)?;
-    let key = attestation_key(&devk, ctx.dev.serial_hash);
-    devk.zeroize();
+    // command that wants it. Dropped as soon as the key is derived, not at the end
+    // of the command.
+    let mut devk = rsk_crypto::read_fused(ctx.state.devk_source);
+    let key = attestation_key(
+        devk.key().ok_or(CtapError::NotAllowed)?,
+        ctx.dev.serial_hash,
+    );
+    devk.wipe();
     let key = key.ok_or(CtapError::Other)?;
-    let (head, m) = chain_head(&ctx.dev, ctx.fs);
+    let (head, m) = chain_head(&ctx.dev, ctx.fs).map_err(|_| CtapError::Other)?;
 
     let mut msg = [0u8; CKPT_TAG.len() + 32 + 4 + 32];
     let mut p = 0;

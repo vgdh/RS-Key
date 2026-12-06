@@ -5,10 +5,10 @@
 # The Kani roster, in tiers, with one owner.
 #
 # The proofs used to run in one place — the daily `deep-checks` row — because one
-# harness in `rsk-rescue` costs half an hour or more and nothing that expensive
+# harness in `rsk-phy` costs half an hour or more and nothing that expensive
 # belongs on a pull request. But that put every proof a day away from the change that broke
 # it, and the split is cheap once the cost is measured rather than assumed: the
-# whole fast tier discharges in ~212 s of solving (docs/testing.md carries the
+# fast tier discharged in 229 s of solving on 2026-08-26 (assurance/reports/testing-evidence.md carries the
 # table), while four crates hold everything slow.
 #
 # So: `pr` on every pull request that touches the crates, `state` additionally
@@ -17,7 +17,7 @@
 #
 # The tier membership lives here and nowhere else. It used to be a hand-written
 # `-p` list repeated in the workflow, in the workflow's own header comment and in
-# docs/testing.md, kept in step by `scripts/kani_gate.py` comparing the three
+# assurance/reports/testing-evidence.md, kept in step by `scripts/kani_gate.py` comparing the three
 # strings; three copies were the most that guard could hold, and a fourth tier
 # would have been a fourth copy. `--tiers` prints the table, and that is what the
 # guard reads, so the rows the CI runs and the list the guard checks cannot
@@ -31,47 +31,62 @@ cd "$(dirname "$0")/.."
 
 # --- the tiers ---------------------------------------------------------------
 #
-# FAST: every crate whose whole harness set discharges in under a minute a
-# harness. Measured 2026-08-13 on kani 0.67.0 under load — 49 harnesses, 200 s of
-# solving all told, the slowest three being `rsk-piv::set_protected…` at 45 s,
-# `rsk-led::every_block_length…` at 44 s and `indices_in_range` at 29 s. The
-# `rsk-device` six (the presence arbitration) cost 3 s together, and the four
-# `rsk-fs::powercut` rules 0.5 s.
+# FAST: the crates whose harnesses fit the PR tier's five-minute cap.
+# Measured 2026-08-26 on kani 0.67.0, idle 18-core Apple M5 Pro — 63
+# harnesses, 229 s of solving all told, the slowest three being
+# `rsk-usb::no_buffer_overrun_after_any_single_frame` at 39 s,
+# `rsk-piv::set_protected…` at 37 s and `rsk-led::every_block_length…` at 34 s.
+# The `rsk-device` seven (the presence arbitration) cost 2 s together, and the
+# four `rsk-fs::powercut` rules 0.4 s.
 # `--harness-timeout 5m` below is the tripwire on that claim: a harness that
 # grows past it fails the PR row rather than quietly making every pull request
 # wait, and the answer is to move its crate to SLOW, not to raise the cap.
 FAST="rsk-sdk rsk-fs rsk-crypto rsk-openpgp rsk-otp rsk-piv rsk-oath rsk-usb rsk-ui rsk-led rsk-slip39 rsk-bip39 rsk-device"
 
-# SLOW: the arithmetic and the state sequences. `rsk-rescue` carries
-# `serialize_parse_roundtrip` (27m42s measured 2026-08-13; ~80 min was recorded
-# once), `rsk-rsa-asm` the functional division spec and the sieve, `rsk-mldsa` the
-# rounding round-trips, `rsk-fido` the three sequence proofs (~12 min together,
-# and one of them peaks at 9.3 GiB).
-SLOW="rsk-rescue rsk-rsa-asm rsk-mldsa rsk-fido"
+# SLOW: the arithmetic and the state sequences. `rsk-phy` carries
+# `serialize_parse_roundtrip` (18m35s measured 2026-08-26; 27m42s in 2026-08-13's
+# reading and ~80 min on a hosted runner once), `rsk-rsa` the functional division
+# spec and the sieve — and the sieve is the expensive half by an order of
+# magnitude, `sieve_step_keeps_residues` alone at 1058 s against
+# `mod_small_matches_value`'s 87 s — `rsk-mldsa` the rounding round-trips,
+# `rsk-fido` the three sequence proofs (519 s together in the `state` tier, and
+# one of them peaks at 9.3 GiB).
+# The `rsk-phy` figures are no longer inherited: they were first taken while that
+# harness lived in `rsk-rescue` and `189f24c` moved the file byte-identical, but
+# both this one and HEAVY's below are re-measured under the current crate name.
+SLOW="rsk-phy rsk-rsa rsk-mldsa rsk-fido"
 
 # HEAVY: the crates that get a job of their own, because their peak
-# solver memory is near what a hosted runner has left over. Measured 2026-08-14:
-# `rsk-rescue`'s phy round-trip peaks at 11.1 GB and the runner dies under it
-# ("received a shutdown signal" at 50-58 min, twice, against a 6 h job cap and
-# with the run's other jobs still going, so neither a timeout nor a cancel);
+# solver memory is near what a hosted runner has left over. `rsk-phy`'s
+# round-trip peaked at 11.1 GB when this split was drawn and the runner died
+# under it ("received a shutdown signal" at 50-58 min, twice, against a 6 h job
+# cap and with the run's other jobs still going, so neither a timeout nor a
+# cancel); re-measured 2026-08-26 the tier peaks at 19.9 GiB, so the number the
+# split was drawn by was low — and not like for like, since 11.1 was the harness
+# and 19.9 GiB is the tier's peak RSS — in the direction that argues for the
+# split.
 # `rsk-fido`'s 9.3 GiB fits, which the `state` row demonstrates on every run. The
 # ceiling therefore sits between the two, and the split is drawn by that number
 # rather than by how long a crate takes. The LIGHT shards below are the rest of
 # `all`, so nothing stops being proved — this job can die without taking the other
 # sixteen crates' verdicts with it.
-HEAVY="rsk-rescue"
+HEAVY="rsk-phy"
 
 # `all` less HEAVY, split three ways, one runner each. It used to be a single row
 # whose wall time was the sum of every crate's solving; three make it the slowest
 # shard's instead, and a shard that dies costs its own crates only — the reasoning
 # that drew HEAVY, applied to time rather than to memory.
 #
-# Balanced by cost, not by crate count: the three expensive crates left after
-# HEAVY (`rsk-fido`'s sequence proofs ~12 min, `rsk-rsa-asm`'s division spec and
-# sieve, `rsk-mldsa`'s rounding round-trips) go one per shard, and the fast crates
-# fill in around them.
+# Balanced by cost, not by crate count: the expensive crates left after HEAVY go
+# one per shard and the fast ones fill in around them. Two of the three carry
+# their shard — `rsk-fido`'s sequence proofs 469 s of LIGHT1's 528, `rsk-rsa`'s
+# sieve 1058 s of LIGHT2's 1289 — and the third does not: all four of
+# `rsk-mldsa`'s rounding round-trips discharge in 3.7 s, so LIGHT3 is 162 s
+# against LIGHT2's 1289 s (measured 2026-08-26). Re-balancing
+# moves harnesses between shards and every FLOOR_light* with them, so it is a
+# deliberate change and not one to make while reading the clock.
 LIGHT1="rsk-fido rsk-ui rsk-piv rsk-oath"
-LIGHT2="rsk-rsa-asm rsk-device rsk-fs rsk-crypto rsk-bip39"
+LIGHT2="rsk-rsa rsk-device rsk-fs rsk-crypto rsk-bip39"
 LIGHT3="rsk-mldsa rsk-led rsk-sdk rsk-openpgp rsk-usb rsk-otp rsk-slip39"
 
 # Three hand-written lists can drift the way `without_heavy()`'s one could not: a
@@ -116,16 +131,16 @@ STATEFUL="rsk-fido rsk-fs"
 # they are a consistency check against the tree, not a ratchet against history:
 # deleting a harness and pasting the new number is self-consistent, and only
 # the diff shows it.
-FLOOR_pr=50
-FLOOR_state=8
-FLOOR_all=66
+FLOOR_pr=75
+FLOOR_state=33
+FLOOR_all=108
 # The four weekly rows partition `all`, so these sum to FLOOR_all and the guard
 # checks each against the tree the same way. A harness that moves between shards
 # has to move a number with it.
 FLOOR_heavy=5
-FLOOR_light1=17
-FLOOR_light2=21
-FLOOR_light3=23
+FLOOR_light1=36
+FLOOR_light2=34
+FLOOR_light3=33
 
 # Source-level `kani::cover!`s each tier must report on. Kani 0.67.0 has no
 # `--fail-uncoverable`, so an unsatisfiable cover prints "N of M cover properties
@@ -134,13 +149,13 @@ FLOOR_light3=23
 # is caught on its own (the row fails when the per-check listing is absent); the
 # floor is for the partial case, a cover that stopped being reported while the
 # rest still are. Counted from source by the same guard as the floors above.
-COVERS_pr=23
-COVERS_state=9
-COVERS_all=31
+COVERS_pr=60
+COVERS_state=39
+COVERS_all=89
 COVERS_heavy=1
-COVERS_light1=11
-COVERS_light2=3
-COVERS_light3=16
+COVERS_light1=38
+COVERS_light2=14
+COVERS_light3=36
 
 # `kani::cover!` properties CBMC may report unsatisfied while their source-level
 # cover is still reached. One `cover!` becomes several properties wherever the
@@ -156,7 +171,15 @@ DEAD_COVER_COPIES_MAX=1
 # non-convergent proof rather than the tier — but the run then exits 1, `pipefail`
 # ends this script at the `tee`, and none of the checks below is reached (measured).
 TIMEOUT_pr=5m
-TIMEOUT_state=30m
+# 30m until 2026-09-08, when it fired for the first time and cost the row its
+# floors exactly as the `all` note below predicts. What tripped it is not a slow
+# proof but a hosted runner: `credmgmt::no_authorization_bypass_rps_begin_at_call_site`
+# verifies in 262 s on an M5 Pro and did not converge in 30m there, so the factor
+# is past 7x where the phy round-trip's is 4.3x. 60m keeps the cap BELOW the job's
+# 90m so a non-convergent proof is still named rather than the job being cut
+# blind mid-harness, which is how this one was found. What it costs on the runner
+# is still unmeasured; the next run is what measures it.
+TIMEOUT_state=60m
 # The runner's own ceiling, deliberately, because on this tier a cap that fires is
 # worse than no cap: the run exits 1, `pipefail` ends the script at the `tee`, and
 # `FLOOR_all` and `COVERS_all` go unread — the row reports nothing rather than
@@ -248,26 +271,8 @@ for c in $crates; do
   packages="$packages -p $c"
 done
 
-# Kani has no model for inline assembly, and `cpufeatures`' runtime CPU probe is
-# written in it: on an x86_64 host any harness that hashes reaches
-# `core::arch::x86_64::__cpuid_count` and Kani fails it as an unsupported
-# construct — a tool limit wearing the shape of a property violation. Invisible on
-# aarch64, where that call does not exist, which is why the harness that hit this
-# was green on the maintainer's Mac and red the first time CI ran it.
-#
-# The soft backends remove the probe. Three take a `--cfg`; sha2 0.10 takes a
-# Cargo FEATURE, so the crates that verify carry an opt-in `kani-soft` and only
-# this script turns it on. It must never reach the firmware: forcing soft swaps
-# sha2's XIP-cache-sized compressor for its ~28 KB unrolled one, and the image
-# moves (measured, same size, different hash).
-#
-# Named bare, and every selected crate has to declare it. `cargo kani` compiles
-# the whole selection in one cargo pass and then re-invokes cargo ONCE PER
-# SELECTED PACKAGE — and there a feature the package does not have is a hard
-# error, whatever its siblings in the same run declare. So `rsk-crypto/kani-soft`
-# survives the first pass and dies on the second, at `rsk-fs`; a bare name dies
-# the same way. Asserted rather than assumed, because the roster is the thing
-# that drifts: add a crate to a tier and this says what it is missing.
+# Kani cannot model runtime CPU probes; force portable crypto for host proofs.
+# Keep kani-soft on every selected crate because Cargo is re-invoked per package.
 missing=""
 for c in $crates; do
   grep -q '^kani-soft = ' "crates/$c/Cargo.toml" 2>/dev/null || missing="$missing $c"
@@ -281,7 +286,14 @@ if [ -n "$missing" ]; then
   exit 2
 fi
 packages="$packages --features kani-soft"
-export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--cfg sha2_backend=\"soft\" --cfg poly1305_force_soft --cfg sha1_force_soft"
+export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--cfg sha2_backend=\"soft\" --cfg sha2_backend_soft=\"compact\" --cfg poly1305_backend=\"soft\" --cfg sha1_backend=\"soft\" --cfg aes_backend=\"soft\" --cfg chacha20_backend=\"soft\" --cfg polyval_backend=\"soft\""
+
+# FIDO's real HMAC proofs make CBMC build hundreds of automatic reachability
+# traces on successful runs. Assertions and the required cover witnesses
+# still run with those diagnostics off.
+if [[ " $crates " == *" rsk-fido "* ]]; then
+  set -- --no-assertion-reach-checks "$@"
+fi
 
 log=$(mktemp)
 # `set -e` + `pipefail` end this script at the `tee` on any failing run, so an
@@ -293,7 +305,10 @@ echo "== kani ($tier): $(echo "$crates" | xargs | tr ' ' ',') =="
 # (set above) keeps cargo-kani's own failure the pipeline's, so a real property
 # violation ends the run here and never reaches the floor check below.
 # shellcheck disable=SC2086 # $packages is our own list, word-splitting intended
-cargo kani $packages -Z unstable-options --harness-timeout "$timeout" "$@" 2>&1 | tee "$log"
+# `-Z stubbing` for `credmgmt_kani.rs`'s HMAC stand-in, which is what keeps the
+# two call-site harnesses inside a hosted runner's memory. The two MAC
+# harnesses run the real HMAC.
+cargo kani $packages -Z unstable-options -Z stubbing --harness-timeout "$timeout" "$@" 2>&1 | tee "$log"
 
 # Kani's own count, off its summary line: "Complete - N successfully verified
 # harnesses, 0 failures, N total."

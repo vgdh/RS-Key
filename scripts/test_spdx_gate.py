@@ -15,6 +15,7 @@ import subprocess
 
 import pytest
 
+import gate_lines
 import spdx_gate
 
 HEADER = f"// {spdx_gate.HEADER}\n// Copyright (C) 2026 RS-Key contributors\n"
@@ -36,10 +37,6 @@ class Tree:
         self.write("LICENSE", "the licence itself\n")
         self.write("third_party/upstream/LICENSE", "MIT\n")
         self.write("third_party/upstream/test_it.py", "def test(): pass\n")
-        self.write(
-            "crates/rsk-rsa-asm/csrc/bignum.c",
-            "/*\n* Copyright (c) 2025 Someone Else\n*/\nint f(void) { return 0; }\n",
-        )
         subprocess.run(["git", "-C", str(root), "init", "-q"], check=True)
 
     def write(self, rel, text):
@@ -90,6 +87,11 @@ def test_a_rust_file_with_no_header(tree):
 def test_a_python_file_with_no_header(tree):
     tree.write("scripts/other.py", "print('hi')\n")
     assert only(tree.problems(), "scripts/other.py has no")
+
+
+def test_an_mjs_file_with_no_header(tree):
+    tree.write(".github/scripts/publisher.mjs", "export const value = 1;\n")
+    assert only(tree.problems(), ".github/scripts/publisher.mjs has no")
 
 
 def test_a_header_below_the_window(tree):
@@ -145,8 +147,11 @@ def test_a_vendored_file_under_its_own_licence(tree):
 
 def test_vendored_c_with_its_own_copyright_block(tree):
     """No LICENSE beside it, so the notice in the file is what excuses it."""
+    tree.write(
+        "third_party/standalone/example.c",
+        "/*\n* Copyright (c) 2025 Someone Else\n*/\nint f(void) { return 0; }\n",
+    )
     assert tree.problems() == []
-    assert "csrc" in " ".join(spdx_gate.EXEMPT)
 
 
 # --- the exemptions are a debt, so they are checked too -----------------------
@@ -228,7 +233,7 @@ def test_the_two_sets_do_not_overlap():
 
 def test_check_sh_still_runs_the_guard():
     check = (spdx_gate.ROOT / "scripts/check.sh").read_text()
-    assert "scripts/spdx_gate.py" in check
+    assert gate_lines.runs(check, "scripts/spdx_gate.py")
 
 
 def test_the_tests_are_named_after_the_guard():

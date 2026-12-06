@@ -9,7 +9,7 @@ use super::*;
 
 /// Persisted display-settings record: the backlight level and display-sleep timeout
 /// edited in Settings → Display, read at boot ([`Ui::new`]) and rewritten on
-/// Settings exit ([`Ui::persist_settings`]) so they survive a reboot. In the system
+/// Settings exit ([`Local::persist_settings`]) so they survive a reboot. In the system
 /// config FID range next to `EF_PHY` (`0xE020`) / `EF_META`, outside every applet's
 /// reset scope; not reachable by any host APDU. The touch timeout is *not* here — it
 /// rides `EF_PHY`'s `PresenceTimeout` tag, the same record `rsk hw --touch-timeout`
@@ -29,6 +29,9 @@ enum Nav {
     Goto(SettingsPage),
     /// Leave the menu, handing the ambient loop its next destination.
     Leave(Option<NavTab>),
+    /// A factory reset wiped the store and queued its reboot: leave writing nothing, as an
+    /// edit the debounce has not flushed would re-create its record past the wipe.
+    Wiped,
 }
 
 /// The −/+ of an adjust page, or `None` for Back / a miss — which [`adjust_exit`]
@@ -73,23 +76,23 @@ fn settings_sleep(p: rsk_ui::Point, dirty: &mut bool) -> Nav {
     Nav::Stay
 }
 
-impl<'a, P, T, H, S, R> Ui<'a, P, T, H, S, R>
+impl<'a, P, T, H, S, R> Local<'_, 'a, P, T, H, S, R>
 where
-    P: DrawTarget<Color = Rgb565>,
+    P: rsk_ui::scene::FrameTarget,
     T: TouchPad,
     H: Hooks,
     S: rsk_fs::Storage,
-    R: rsk_device::Rng,
+    R: rsk_sdk::Rng,
 {
     /// Paint a settings page, snapshotting the live brightness/timeout/identity into
     /// the view. Clears `shown` so the ambient loop repaints once the menu releases
     /// the panel.
     fn render_settings(&mut self, page: SettingsPage) {
-        // Read every store-backed flag under ONE borrow: multiple `self.fs.borrow_mut()`
+        // Read every store-backed flag under ONE borrow: multiple `self.cells.fs.borrow_mut()`
         // temporaries in a single expression all live to the end of the statement, so a
         // second one would panic the RefCell (`already borrowed`).
         let (device_pin_set, fido_pin_set, backup_sealed) = {
-            let mut fs = self.fs.borrow_mut();
+            let mut fs = self.cells.fs.borrow_mut();
             (
                 rsk_fido::passkeys::device_pin_is_set(&mut fs),
                 rsk_fido::passkeys::pin_is_set(&mut fs),
@@ -106,8 +109,9 @@ where
             device_pin_set,
             fido_pin_set,
             backup_sealed,
+            scramble_pin: self.scramble_pin,
         };
-        let _ = rsk_ui::render(&mut self.panel, &Screen::Settings(view));
+        let _ = rsk_ui::render(&mut self.frame(), &Screen::Settings(view));
         self.shown = None;
     }
 
@@ -131,7 +135,7 @@ where
         let persist_after = Duration::from_millis(SETTINGS_PERSIST_QUIET_MS);
 
         // Track whether the user actually changed a knob, so the persist on exit is one
-        // flash write per editing session (on every exit path), not one per −/+ tap.
+        // flash write per editing session (on every exit but a wipe's), not one per −/+ tap.
         let mut display_dirty = false;
         let mut presence_dirty = false;
 
@@ -145,12 +149,19 @@ where
                 let repaint = match match page {
                     SettingsPage::Root => self.settings_root(p, &mut last),
                     SettingsPage::Display => settings_display(p),
-                    SettingsPage::Security => self.settings_security(p, &mut last),
+                    SettingsPage::Security => {
+                        self.settings_security(p, &mut last, &mut display_dirty)
+                    }
                     SettingsPage::Brightness => self.settings_brightness(p, &mut display_dirty),
                     SettingsPage::Timeout => self.settings_timeout(p, &mut presence_dirty),
                     SettingsPage::Sleep => settings_sleep(p, &mut display_dirty),
                 } {
                     Nav::Leave(next) => break next,
+                    Nav::Wiped => {
+                        display_dirty = false;
+                        presence_dirty = false;
+                        break None;
+                    }
                     Nav::Idle => false,
                     Nav::Stay => true,
                     Nav::Goto(next) => {
@@ -214,10 +225,10 @@ where
             // Security drills into Set/Change PIN + Factory reset (the destructive
             // reset lives one tap deeper).
             Some(RootEntry::Security) => Nav::Goto(SettingsPage::Security),
-            // Firmware: the installed-version + reboot-to-update sub-flow. A
-            // completed update hold queues a reboot and returns `true` — leave the
-            // menu so the ambient loop can park and hand the executor to the worker,
-            // which scrubs + resets. A cancel falls back to this list.
+            // Firmware: the installed-version + reboot-to-update sub-flow. A completed
+            // hold queues a reboot and returns `true`: leave, still writing a pending edit
+            // (an update wipes nothing), so the ambient loop can park and hand the executor
+            // to the worker, which scrubs + resets. A cancel falls back to this list.
             Some(RootEntry::Firmware) => {
                 if self.run_firmware() {
                     return Nav::Leave(None);
@@ -231,7 +242,7 @@ where
 
     /// Security: each row runs its own modal, which may take many seconds — so the
     /// inactivity clock restarts when one returns, not when the tap landed.
-    fn settings_security(&mut self, p: rsk_ui::Point, last: &mut Instant) -> Nav {
+    fn settings_security(&mut self, p: rsk_ui::Point, last: &mut Instant, dirty: &mut bool) -> Nav {
         if rsk_ui::hit_title_back(p) {
             return Nav::Goto(SettingsPage::Root);
         }
@@ -239,15 +250,22 @@ where
             Some(SecurityEntry::DevicePin) => self.run_set_pin(PinScope::Device),
             Some(SecurityEntry::FidoPin) => self.run_set_pin(PinScope::Fido),
             Some(SecurityEntry::PivPin) => self.run_piv_pins(),
+            // A toggle, so it stays on this page: flip, mark the record dirty, repaint.
+            Some(SecurityEntry::ScramblePin) => {
+                self.scramble_pin = !self.scramble_pin;
+                *dirty = true;
+                return Nav::Stay;
+            }
             Some(SecurityEntry::AuditLog) => self.run_auditlog(),
             Some(SecurityEntry::Backup) => self.run_backup(),
-            // A confirmed reset queues the reboot and returns `true` — leave at once
-            // so nothing runs between the wipe and the reset (`persist_settings`
-            // would otherwise re-create EF_DISPLAY, carrying `pin_declined` across
-            // the factory reset). A cancel falls back to this page.
+            // A confirmed reset queues the reboot and returns `true`. A cancel or a failed
+            // wipe falls back to this page.
             Some(SecurityEntry::FactoryReset) => {
                 if self.run_factory_reset() {
-                    return Nav::Leave(None);
+                    // The wipe took `EF_PIN`, but a token lives in RAM until the reset and a
+                    // host command already waiting runs first: end that session now.
+                    self.hooks.note_local_pin_changed();
+                    return Nav::Wiped;
                 }
             }
             None => return Nav::Idle,
@@ -263,7 +281,8 @@ where
             return adjust_exit(p);
         };
         let was = self.brightness;
-        self.set_brightness(rsk_ui::step_brightness(self.brightness, step));
+        let level = rsk_ui::step_brightness(self.brightness, step);
+        self.set_brightness(level);
         *dirty |= self.brightness != was;
         Nav::Stay
     }
@@ -294,24 +313,23 @@ where
         }
         if save_presence {
             let secs = (self.hooks.presence_timeout_ms() / 1000) as u8;
-            let mut fs = self.fs.borrow_mut();
-            let mut phy = rsk_rescue::phy::load(&mut fs).unwrap_or_default();
-            phy.presence_timeout = Some(secs);
-            let _ = rsk_rescue::phy::save(&mut fs, &phy);
+            let mut fs = self.cells.fs.borrow_mut();
+            let _ = rsk_phy::update(&mut fs, |phy| phy.presence_timeout = Some(secs));
         }
     }
 
     /// Write the live display settings (brightness + sleep) plus the persisted
-    /// `pin_declined` flag to `EF_DISPLAY` in one record. Every `EF_DISPLAY` write goes
+    /// `pin_declined` and `scramble_pin` flags to `EF_DISPLAY` in one record. Every `EF_DISPLAY` write goes
     /// through here so the onboarding flag is never dropped by a brightness/sleep save (and
-    /// vice-versa) — the record carries all three fields. Synchronous; the worker is parked.
+    /// vice-versa) — the record carries all four fields. Synchronous; the worker is parked.
     pub(super) fn save_display_config(&mut self) {
         let cfg = rsk_ui::DisplayConfig {
             brightness: self.brightness,
             sleep_secs: (SLEEP_TIMEOUT_MS.load(Ordering::Relaxed) / 1000) as u16,
             pin_declined: self.pin_declined,
+            scramble_pin: self.scramble_pin,
         };
-        let _ = self.fs.borrow_mut().put(EF_DISPLAY, &cfg.encode());
+        let _ = self.cells.fs.borrow_mut().put(EF_DISPLAY, &cfg.encode());
     }
 }
 

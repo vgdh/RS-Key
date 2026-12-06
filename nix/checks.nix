@@ -36,12 +36,12 @@ in
     nativeBuildInputs = [
       pkgs.rustPlatform.cargoSetupHook
       toolchain
-      pkgs.gcc-arm-embedded # rsk-rsa-asm's build.rs (cc) even on the host build
+      pkgs.gcc-arm-embedded # rsk-rsa's build.rs (cc) even on the host build
     ];
     buildPhase = ''
       runHook preBuild
       cargo test --offline --frozen --target ${hostTarget} \
-        --workspace --exclude firmware --exclude rsk-wipe
+        --workspace --exclude firmware --exclude firmware-ns --exclude rsk-wipe
       runHook postBuild
     '';
     installPhase = "touch $out";

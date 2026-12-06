@@ -1,6 +1,30 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 RS-Key contributors
 
+//! The transport's tests, and the mutation table that says they can fail.
+//!
+//! `SEC-TRANS-001..003` are checked by TLC and by five Kani harnesses. Neither
+//! answers the question the exit criterion asks: does `cargo test -p rsk-usb` —
+//! the row CI actually runs — go red on the same defects, and for the right
+//! reason? `formal/comutants.toml` records three that do
+//! (`BugContIgnoresChannel`, `BugContIgnoresSeq`, `BugInitLenUnchecked`), and it
+//! cannot record the three below: an entry there is closed-world against a
+//! `TransMut_*.cfg`, and a new configuration costs a TLC tier pair. So they are
+//! measured and kept here instead, with the assertion that fell and the
+//! DIRECTION it fell in — a mutant killed by an "it should have succeeded" is a
+//! mutant killed for the inverse defect, which this tree has scored twice.
+//!
+//! Each anchor is an exact find/replace in `crates/rsk-usb/src/ctaphid.rs`,
+//! resolving exactly once; each patch compiled and ran all 62 tests, so none is
+//! a build break wearing a kill's colour.
+//!
+//! | Defect | Anchor, and what it becomes | The assertion that fell, and its direction |
+//! |---|---|---|
+//! | wrong channel, INIT-type arm | the BUSY return at `crates/rsk-usb/src/ctaphid.rs:473-477`, deleted | `init_other_channel_busy`: `Error(cid, 4)` where `Error(cid, 6)` was owed — `INVALID_SEQ` in place of `CHANNEL_BUSY`. `an_interfering_frame_never_moves_the_owners_transaction`: `owner: None` where `Some(0x1122_3344)` was owed. Both say a stranger's frame was ACTED ON, not that an honest one was refused |
+//! | premature completion | `crates/rsk-usb/src/ctaphid.rs:525` relaxed to `self.cur + CONT_DATA >= self.bcnt` | NINE tests fall, and the count matters because most are not witnesses. `multi_frame_reassembly` is: `Message(..)` where `None` was owed after the INIT of a two-frame message — a message COMPLETED that had not arrived. `cont_wrong_cid_busy`, `init_other_channel_busy` and `wrong_seq_aborts` say the same at their own INIT. TWO fall the other way round — `max_length_message` and `roundtrip`, `None` where `Message` was owed — the far side of the same defect, which proves nothing alone; `the_declared_length_is_refused_one_byte_past_the_buffer` reads 7550 for 7609, one CONT frame short, on that same reading. And `an_interfering_frame_never_moves_the_owners_transaction:631` fells its own SETUP ("the pre-state is not a live transaction"), so it is a casualty, not evidence |
+//! | the copy bound | `crates/rsk-usb/src/ctaphid.rs:514` relaxed to `CONT_DATA` | Exactly ONE killer, which is the row's point: `a_partial_last_frame_advances_by_its_remainder_and_no_further` — "the tail advanced by more than it carried", `cur` 116 where 67 was owed, the index walked PAST the declared length. Nothing else in the suite sees it: `CTAP_MAX_MESSAGE - INIT_DATA` divides by `CONT_DATA` exactly, so every other test's last frame is full and the `min` never bites |
+//! | CONTROL — no patch | — | 62 passed, exit 0: the row is not red for a reason of its own |
+
 use super::*;
 
 // Build an INIT report: cid | cmd | bcnt_hi | bcnt_lo | data...
@@ -47,13 +71,22 @@ fn single_frame_ping() {
 fn multi_frame_reassembly() {
     let mut asm = Reassembler::new();
     let cid = 0x0100_0000;
-    // 57 (INIT) + 59 (CONT0) + 10 (CONT1) = 126 bytes.
-    let mut payload = [0u8; 126];
+    // INIT + one whole CONT + a remainder, sized off the frame widths: 126 is three
+    // frames only while INIT_DATA is 57 and CONT_DATA 59.
+    const TAIL: usize = 10;
+    const LEN: usize = INIT_DATA + CONT_DATA + TAIL;
+    const _: () = assert!(TAIL < CONT_DATA); // or the last frame is not part-full
+    let mut payload = [0u8; LEN];
     for (i, b) in payload.iter_mut().enumerate() {
         *b = i as u8;
     }
     assert_eq!(
-        asm.feed(&init_frame(cid, CTAPHID_PING, 126, &payload[..INIT_DATA])),
+        asm.feed(&init_frame(
+            cid,
+            CTAPHID_PING,
+            LEN as u16,
+            &payload[..INIT_DATA]
+        )),
         Outcome::None
     );
     assert_eq!(
@@ -109,6 +142,35 @@ fn broadcast_non_init_rejected() {
     let mut asm = Reassembler::new();
     let out = asm.feed(&init_frame(CID_BROADCAST, CTAPHID_PING, 0, &[]));
     assert_eq!(out, Outcome::Error(CID_BROADCAST, ERR_INVALID_CHANNEL));
+}
+
+#[test]
+fn a_broadcast_continuation_never_changes_the_owners_transaction() {
+    let mut asm = Reassembler::new();
+    let bad = cont_frame(CID_BROADCAST, 0, &[0xEE]);
+    assert_eq!(
+        asm.feed(&bad),
+        Outcome::Error(CID_BROADCAST, ERR_INVALID_CHANNEL)
+    );
+    assert!(!asm.in_progress());
+
+    let cid = 0x1122_3344;
+    let data = [0x5A; INIT_DATA + 1];
+    assert_eq!(
+        asm.feed(&init_frame(cid, CTAPHID_CBOR, data.len() as u16, &data)),
+        Outcome::None
+    );
+    assert_eq!(
+        asm.feed(&bad),
+        Outcome::Error(CID_BROADCAST, ERR_INVALID_CHANNEL)
+    );
+    assert!(asm.in_progress());
+    assert_eq!(asm.current_cid(), cid);
+    assert_eq!(
+        asm.feed(&cont_frame(cid, 0, &data[INIT_DATA..])),
+        Outcome::Message(cid, CTAPHID_CBOR)
+    );
+    assert_eq!(asm.message(), &data);
 }
 
 #[test]
@@ -319,11 +381,17 @@ fn tx_empty_still_emits_init() {
     assert_eq!(frames[0][6], 0);
 }
 
+/// A payload of exactly four frames — INIT, two whole continuations, a remainder.
+/// Sized off the frame widths because the two tests below assert the *count*, and
+/// 200 bytes is four frames only while INIT_DATA is 57 and CONT_DATA 59.
+const FOUR_FRAME_TAIL: usize = 25;
+const FOUR_FRAME_LEN: usize = INIT_DATA + 2 * CONT_DATA + FOUR_FRAME_TAIL;
+const _: () = assert!(FOUR_FRAME_TAIL > 0 && FOUR_FRAME_TAIL <= CONT_DATA);
+
 #[test]
 fn tx_multi_frame_seq_increments() {
-    let data = [0xCD; 200];
+    let data = [0xCD; FOUR_FRAME_LEN];
     let frames: Vec<_> = TxFrames::new(0x0100_0000, CTAPHID_MSG, &data).collect();
-    // 200 = 57 (INIT) + 59 + 59 + 25 → 4 frames.
     assert_eq!(frames.len(), 4);
     assert_eq!(frames[0][4], CTAPHID_MSG);
     assert_eq!(frames[1][4], 0); // seq 0
@@ -334,7 +402,23 @@ fn tx_multi_frame_seq_increments() {
 // Drive every payload length through TX framing then RX reassembly.
 #[test]
 fn roundtrip() {
-    for &len in &[0usize, 1, 56, 57, 58, 116, 200, 1000, CTAP_MAX_MESSAGE] {
+    // The three around the INIT/CONT split and the one exactly on the first
+    // continuation boundary are DERIVED: copied as 56/57/58/116 they straddle
+    // nothing at any other `HID_RPT_SIZE`, and a defect that only bites where a
+    // message ends on a frame edge walks through. Measured at `HID_RPT_SIZE = 68`
+    // with `in_tx = bcnt > CONT_DATA` — an INIT_DATA/CONT_DATA slip — the whole
+    // ctaphid suite reported 31 passed, 0 failed.
+    for &len in &[
+        0usize,
+        1,
+        INIT_DATA - 1,
+        INIT_DATA,
+        INIT_DATA + 1,
+        INIT_DATA + CONT_DATA,
+        200,
+        1000,
+        CTAP_MAX_MESSAGE,
+    ] {
         let cid = 0x0100_0000;
         let cmd = CTAPHID_PING;
         let mut data = [0u8; CTAP_MAX_MESSAGE];
@@ -374,9 +458,9 @@ struct StallSink {
     attempts: usize,
 }
 impl FrameSink for StallSink {
-    async fn write_frame(&mut self, _frame: &[u8; HID_RPT_SIZE]) {
+    async fn write_frame(&mut self, _frame: &[u8; HID_RPT_SIZE]) -> Result<(), EndpointError> {
         self.attempts += 1;
-        core::future::pending::<()>().await
+        core::future::pending::<Result<(), EndpointError>>().await
     }
 }
 
@@ -385,8 +469,9 @@ struct CountingSink {
     written: usize,
 }
 impl FrameSink for CountingSink {
-    async fn write_frame(&mut self, _frame: &[u8; HID_RPT_SIZE]) {
+    async fn write_frame(&mut self, _frame: &[u8; HID_RPT_SIZE]) -> Result<(), EndpointError> {
         self.written += 1;
+        Ok(())
     }
 }
 
@@ -415,7 +500,7 @@ fn write_frames_abandons_when_host_stalls() {
 #[test]
 fn write_frames_writes_every_frame_when_host_drains() {
     let mut sink = CountingSink { written: 0 };
-    let data = [0xCD; 200]; // 57 + 59 + 59 + 25 → 4 frames
+    let data = [0xCD; FOUR_FRAME_LEN];
     // Timeout never fires, so each write wins its race and all frames go out.
     let done = poll_bounded(
         write_frames(&mut sink, 0x0100_0000, CTAPHID_MSG, &data, || {
@@ -503,16 +588,20 @@ fn only_a_broadcast_init_survives_someone_elses_lock() {
 /// command itself as producing "some visual or audible identification". A build
 /// with nothing to flash must therefore leave the bit clear: the host offers wink
 /// to tell two identical-looking keys apart, so a silent success points the user
-/// at the wrong key. CBOR and LOCK are unconditional — both commands are
-/// implemented, and a host decides whether to *try* CTAPHID_LOCK from this byte,
-/// so an unset bit hides a working feature. NMSG stays clear (U2F is implemented).
+/// at the wrong key. CBOR is unconditional, and NMSG stays clear (U2F is
+/// implemented). LOCK is implemented but claims no bit: CTAP defines none, and has
+/// the pre-standard `0x02` a YubiKey 5.8.0 leaves clear set to zero like any other.
 #[test]
 fn wink_is_claimed_only_where_something_can_flash() {
-    assert_eq!(
-        init_capabilities(true),
-        CAPFLAG_WINK | CAPFLAG_LOCK | CAPFLAG_CBOR
-    );
-    assert_eq!(init_capabilities(false), CAPFLAG_LOCK | CAPFLAG_CBOR);
+    assert_eq!(init_capabilities(true), CAPFLAG_WINK | CAPFLAG_CBOR);
+    assert_eq!(init_capabilities(false), CAPFLAG_CBOR);
+    for can_wink in [true, false] {
+        assert_eq!(
+            init_capabilities(can_wink) & CAPFLAG_LOCK,
+            0,
+            "a reserved bit"
+        );
+    }
     assert_eq!(
         init_capabilities(false) & CAPFLAG_WINK,
         0,
@@ -569,4 +658,345 @@ fn wink_is_refused_where_the_capability_bit_is_clear() {
     };
     assert_eq!(perform_wink(&mut lit), (CTAPHID_WINK, &[] as &[u8]));
     assert!(lit.winked, "a build with an indicator still flashes it");
+}
+
+/// The transport pilot's three properties at concrete frames, so the PR gate
+/// carries what `cargo kani` proves symbolically once a week.
+///
+/// `cont_wrong_cid_busy` and `init_other_channel_busy` above already check the
+/// STATUS a stranger's frame gets back. What they do not check is the owner's
+/// transaction, and that is the property: BUSY is only half of
+/// `NoCrossChannelSplice` — the other half is that nothing moved. A walk rather
+/// than a case, for the same reason the panel's key grids needed one: an
+/// interfering frame has several shapes, and a test naming one catches the
+/// mutation that shape happens to meet.
+#[test]
+fn an_interfering_frame_never_moves_the_owners_transaction() {
+    use crate::ctaphid::transport_assurance::TxView;
+
+    const OWNER: u32 = 0x1122_3344;
+    let payload = [0xABu8; INIT_DATA + CONT_DATA];
+    // Two frames' worth declared, one delivered: the transaction is open and
+    // exactly one continuation short.
+    let mut r = Reassembler::new();
+    r.feed(&init_frame(
+        OWNER,
+        CTAPHID_CBOR,
+        payload.len() as u16,
+        &payload,
+    ));
+    let open = r.tx_view();
+    assert_eq!(
+        open.owner,
+        Some(OWNER),
+        "the pre-state is not a live transaction"
+    );
+
+    for other in [1u32, 0x1122_3345, 0xFFFF_FFFE, OWNER ^ 0x8000_0000] {
+        for frame in [
+            cont_frame(other, 0, &payload),
+            cont_frame(other, 7, &payload),
+            init_frame(other, CTAPHID_CBOR, 64, &payload),
+            init_frame(other, CTAPHID_PING, 1, &payload),
+        ] {
+            let mut r2 = r.clone_for_probe();
+            let out = r2.feed(&frame);
+            assert!(
+                matches!(out, Outcome::Error(..)),
+                "a frame from {other:#010x} was accepted mid-transaction"
+            );
+            assert_eq!(
+                r2.tx_view(),
+                open,
+                "a frame from {other:#010x} moved the owner"
+            );
+        }
+    }
+
+    // …and the owner's own out-of-order continuation aborts rather than filling
+    // the gap: `got` must not advance, whichever wrong sequence byte arrives.
+    for seq in [1u8, 2, 0x7F] {
+        let mut r2 = r.clone_for_probe();
+        let out = r2.feed(&cont_frame(OWNER, seq, &payload));
+        assert!(matches!(out, Outcome::Error(..)), "seq {seq} was accepted");
+        let after = r2.tx_view();
+        assert_eq!(after.got, open.got, "seq {seq} was appended");
+        assert_eq!(after.owner, None, "seq {seq} left the transaction open");
+    }
+
+    // The in-order one completes it, so the walk above was not asserting over a
+    // transaction nothing could have finished either.
+    let mut r2 = r.clone_for_probe();
+    assert!(matches!(
+        r2.feed(&cont_frame(OWNER, 0, &payload)),
+        Outcome::Message(..)
+    ));
+    assert_eq!(
+        r2.tx_view(),
+        TxView {
+            owner: None,
+            seq: 1,
+            got: payload.len(),
+            need: payload.len()
+        }
+    );
+}
+
+/// `NoBufferOverrun`'s two halves at the edge: a declared length one past the
+/// buffer is refused outright, and one exactly at it assembles whole.
+#[test]
+fn the_declared_length_is_refused_one_byte_past_the_buffer() {
+    const CID: u32 = 0x0A0B_0C0D;
+    let big = [0x5Au8; INIT_DATA];
+    let mut r = Reassembler::new();
+    let out = r.feed(&init_frame(
+        CID,
+        CTAPHID_CBOR,
+        (CTAP_MAX_MESSAGE + 1) as u16,
+        &big,
+    ));
+    assert!(matches!(out, Outcome::Error(_, ERR_INVALID_LEN)));
+    assert_eq!(r.tx_view().need, 0, "a refused INIT was still stored");
+
+    let mut r = Reassembler::new();
+    assert!(matches!(
+        r.feed(&init_frame(
+            CID,
+            CTAPHID_CBOR,
+            CTAP_MAX_MESSAGE as u16,
+            &big
+        )),
+        Outcome::None
+    ));
+    assert_eq!(r.tx_view().need, CTAP_MAX_MESSAGE);
+    let mut seq = 0u8;
+    while r.tx_view().owner.is_some() {
+        r.feed(&cont_frame(CID, seq, &[0x5A; CONT_DATA]));
+        seq = seq.wrapping_add(1);
+    }
+    assert_eq!(
+        r.tx_view().got,
+        CTAP_MAX_MESSAGE,
+        "a maximum message did not assemble whole"
+    );
+}
+
+/// A message whose LAST frame is partial. The maximum-length case above cannot
+/// see this: `CTAP_MAX_MESSAGE - INIT_DATA` divides by `CONT_DATA` exactly, so
+/// every continuation of a full-size message is full and the `min` that bounds
+/// the copy never bites. Dropping that bound survives every other test here and
+/// walks `cur` past `bcnt` — the state `NoBufferOverrun` is about, and at the
+/// buffer's end an out-of-bounds write in a `no_std` image.
+#[test]
+fn a_partial_last_frame_advances_by_its_remainder_and_no_further() {
+    const CID: u32 = 0x0203_0405;
+    const TAIL: usize = 10;
+    // Part-full is the whole point of the fixture, so it is checked, not asserted
+    // in prose: at `TAIL == CONT_DATA` the `min` this test drives never bites.
+    const _: () = assert!(TAIL < CONT_DATA);
+    let payload = [0x77u8; INIT_DATA + TAIL];
+    let mut r = Reassembler::new();
+    assert!(matches!(
+        r.feed(&init_frame(
+            CID,
+            CTAPHID_CBOR,
+            payload.len() as u16,
+            &payload
+        )),
+        Outcome::None
+    ));
+    assert_eq!(r.tx_view().got, INIT_DATA);
+
+    assert!(matches!(
+        r.feed(&cont_frame(CID, 0, &payload[INIT_DATA..])),
+        Outcome::Message(..)
+    ));
+    let done = r.tx_view();
+    assert_eq!(
+        done.got,
+        payload.len(),
+        "the tail advanced by more than it carried"
+    );
+    assert_eq!(done.got, done.need);
+    assert_eq!(
+        r.message(),
+        &payload[..],
+        "the assembled message is not what was sent"
+    );
+}
+
+#[test]
+fn default_transport_state_matches_a_fresh_session() {
+    let mut cids = CidAllocator::default();
+    assert_eq!(cids.allocate(), FIRST_CID);
+    let asm = Reassembler::default();
+    assert!(!asm.in_progress());
+    assert!(asm.message().is_empty());
+}
+
+#[test]
+fn an_overlarge_outgoing_message_emits_no_frame() {
+    let data = vec![0xA5; usize::from(u16::MAX) + 1];
+    assert!(TxFrames::new(1, CTAPHID_CBOR, &data).next().is_none());
+}
+
+#[test]
+fn default_handler_hooks_offer_no_vendor_command_or_indicator() {
+    struct Basic;
+    impl MsgHandler for Basic {
+        async fn handle_msg(&mut self, _: u32, _: &[u8], _: &mut [u8]) -> usize {
+            0
+        }
+        async fn handle_cbor(&mut self, _: u32, _: &[u8], _: &mut [u8]) -> usize {
+            0
+        }
+    }
+    let mut handler = Basic;
+    let mut out = [0xA5; 16];
+    assert_eq!(
+        embassy_futures::block_on(handler.handle_vendor(1, 0x40, &[], &mut out)),
+        None
+    );
+    assert_eq!(out, [0xA5; 16]);
+    assert!(!handler.can_wink());
+    handler.wink();
+    handler.reset_app_selection();
+}
+
+#[test]
+fn the_transport_projection_preserves_the_owners_concrete_state() {
+    use super::transport_assurance as probe;
+    let cid = 0x1122_3344;
+    let need = u16::try_from(INIT_DATA + CONT_DATA).unwrap();
+    let mut live = Reassembler::new();
+    assert_eq!(
+        live.feed(&probe::init_frame(cid, CTAPHID_PING, need)),
+        Outcome::None
+    );
+    let mut posed = Reassembler::mid_transaction(cid, 0, INIT_DATA, usize::from(need));
+    posed.cmd = CTAPHID_PING;
+    assert_eq!(live.tx_view(), posed.tx_view());
+    assert!(posed.within_the_buffer());
+    let mut fork = posed.clone_for_probe();
+    assert_eq!(
+        fork.feed(&probe::cont_frame(cid, 0)),
+        Outcome::Message(cid, CTAPHID_PING)
+    );
+    assert_eq!(fork.message().len(), usize::from(need));
+    assert!(fork.within_the_buffer());
+    assert_eq!(posed.tx_view().owner, Some(cid));
+    assert_eq!(posed.tx_view().got, INIT_DATA);
+    assert!(!Reassembler::mid_transaction(cid, 0, 2, 1).within_the_buffer());
+    assert!(!Reassembler::mid_transaction(cid, 0, 0, CTAP_MAX_MESSAGE + 1).within_the_buffer());
+}
+
+#[test]
+fn a_corrupt_probe_cursor_is_refused_before_copying_a_continuation() {
+    let cid = 0x1122_3344;
+    let mut posed =
+        Reassembler::mid_transaction(cid, 0, CTAP_MAX_MESSAGE + 1, CTAP_MAX_MESSAGE + 2);
+    assert_eq!(
+        posed.feed(&super::transport_assurance::cont_frame(cid, 0)),
+        Outcome::Error(cid, ERR_INVALID_LEN)
+    );
+    assert_eq!(posed.tx_view().owner, None);
+}
+
+#[test]
+fn write_frames_stops_after_an_endpoint_error() {
+    struct Closed {
+        attempts: usize,
+    }
+    impl FrameSink for Closed {
+        async fn write_frame(&mut self, _: &[u8; HID_RPT_SIZE]) -> Result<(), EndpointError> {
+            self.attempts += 1;
+            Err(EndpointError::Disabled)
+        }
+    }
+    let mut sink = Closed { attempts: 0 };
+    let data = [0xAB; FOUR_FRAME_LEN];
+    assert!(
+        poll_bounded(
+            write_frames(
+                &mut sink,
+                1,
+                CTAPHID_CBOR,
+                &data,
+                core::future::pending::<()>
+            ),
+            1000
+        )
+        .is_some()
+    );
+    assert_eq!(
+        sink.attempts, 1,
+        "an endpoint reset continued the old response"
+    );
+}
+
+/// The wire vocabulary, pinned to the protocol bytes (CTAP 2.3 §11.2.9.1.3, plus
+/// the pre-standard U2FHID commands `tools/emu` names). `TYPE_INIT | n` and
+/// `TYPE_INIT ^ n` agree for every command here by construction — the INIT bit is
+/// disjoint from every command nibble — so an OR→XOR swap is unobservable. An
+/// `&` in that place is not: `TYPE_INIT & 0x11` is 0x00, a command that erases
+/// itself, and this is the assertion that notices.
+#[test]
+fn the_command_bytes_are_the_protocol_constants() {
+    assert_eq!(CTAPHID_PING, 0x81);
+    assert_eq!(CTAPHID_MSG, 0x83);
+    assert_eq!(CTAPHID_LOCK, 0x84);
+    assert_eq!(CTAPHID_INIT, 0x86);
+    assert_eq!(CTAPHID_WINK, 0x88);
+    assert_eq!(CTAPHID_CBOR, 0x90);
+    assert_eq!(CTAPHID_CANCEL, 0x91);
+    assert_eq!(CTAPHID_KEEPALIVE, 0xBB);
+    assert_eq!(CTAPHID_SYNC, 0xBC);
+    assert_eq!(CTAPHID_ERROR, 0xBF);
+    assert_eq!(CTAPHID_VENDOR_FIRST, 0xC0);
+    assert_eq!(CTAPHID_VERSION, 0xE1);
+    assert_eq!(CTAPHID_UUID, 0xE2);
+}
+
+/// §11.2.9.2.2's lock lasts `seconds` — the field is scaled by 1000, not added to
+/// it. A `+` in place of the `*` makes a 3-second lock expire 1.997 s early, so the
+/// exclusion has to hold right up to `now + seconds * 1000` and end there.
+#[test]
+fn a_lock_lasts_its_whole_seconds_field() {
+    let mut lock = ChannelLock::default();
+    let (mine, theirs) = (0x0100_0000, 0x0100_0001);
+    lock.arm(mine, 3, 1_000);
+    assert!(
+        lock.blocks(theirs, 3_999),
+        "still locked just before expiry"
+    );
+    assert!(!lock.blocks(theirs, 4_000), "expired at now + 3 * 1000 ms");
+}
+
+/// A payload one byte past the INIT frame is one INIT plus one 1-byte
+/// continuation, and the walk must end there. Driving `next()` a bounded number
+/// of times (not collecting) is what makes a continuation whose cursor stops
+/// advancing, or stops a frame early, an assertion failure rather than a
+/// non-terminating stream or a hang.
+#[test]
+fn a_continuation_walk_ends_exactly_at_the_declared_length() {
+    let cid = 0x0100_0000;
+    let data = [0xCD; INIT_DATA + 1];
+    let mut frames = TxFrames::new(cid, CTAPHID_MSG, &data);
+    let init = frames.next().expect("the INIT frame");
+    assert_eq!(
+        ((init[5] as usize) << 8) | init[6] as usize,
+        data.len(),
+        "the INIT frame declares a different length than the payload"
+    );
+    let cont = frames.next().expect("the one continuation");
+    assert_eq!(cont[4], 0, "the continuation's seq");
+    assert_eq!(
+        &cont[5..6],
+        &data[INIT_DATA..],
+        "the continuation carries the remainder"
+    );
+    assert!(
+        frames.next().is_none(),
+        "the walk did not stop at the declared length"
+    );
 }

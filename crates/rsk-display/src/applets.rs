@@ -53,13 +53,13 @@ fn service_title(rp_id: &Label, view: &ServiceView) -> Label {
     }
 }
 
-impl<'a, P, T, H, S, R> Ui<'a, P, T, H, S, R>
+impl<'a, P, T, H, S, R> Local<'_, 'a, P, T, H, S, R>
 where
-    P: DrawTarget<Color = Rgb565>,
+    P: rsk_ui::scene::FrameTarget,
     T: TouchPad,
     H: Hooks,
     S: rsk_fs::Storage,
-    R: rsk_device::Rng,
+    R: rsk_sdk::Rng,
 {
     /// The Passkeys tab — list resident relying parties (read-only), with a drill-in to
     /// each RP's accounts. Enumerates from the shared flash store on entry (the worker is
@@ -88,11 +88,26 @@ where
             if let Some(p) = self.touch.read() {
                 last = Instant::now();
                 if let Some(k) = rsk_ui::hit_pager(p) {
-                    page = paged(page, total, k);
-                    let r = self.load_rps(&mut rows, &mut hashes, page);
-                    n = r.0;
-                    total = r.1;
-                    self.render_list(&rows[..n], page, total);
+                    let next_page = paged(page, total, k);
+                    if next_page != page {
+                        let previous_rows = rows;
+                        let previous_n = n;
+                        let previous_page = page;
+                        let previous_total = total;
+                        page = next_page;
+                        let r = self.load_rps(&mut rows, &mut hashes, page);
+                        n = r.0;
+                        total = r.1;
+                        let _ = rsk_ui::render_passkeys_page(
+                            &mut self.damage_frame(),
+                            &previous_rows[..previous_n],
+                            previous_page,
+                            previous_total,
+                            &rows[..n],
+                            page,
+                            total,
+                        );
+                    }
                     self.touch.wait_release(last, idle_limit);
                     last = Instant::now();
                     continue;
@@ -191,9 +206,24 @@ where
                     };
                 }
                 if let Some(k) = rsk_ui::hit_pager(p) {
-                    view.page = paged(view.page, view.total, k);
-                    self.service_reload(hash, &mut view);
-                    self.service_paint(rp_id, &view);
+                    let next_page = paged(view.page, view.total, k);
+                    if next_page != view.page {
+                        let previous_accounts = view.accts;
+                        let previous_n = view.n;
+                        let previous_page = view.page;
+                        let previous_total = view.total;
+                        view.page = next_page;
+                        self.service_reload(hash, &mut view);
+                        let _ = rsk_ui::render_service_page(
+                            &mut self.damage_frame(),
+                            &previous_accounts[..previous_n],
+                            previous_page,
+                            previous_total,
+                            &view.accts[..view.n],
+                            view.page,
+                            view.total,
+                        );
+                    }
                     self.touch.wait_release(last, idle_limit);
                     last = Instant::now();
                     continue;
@@ -288,7 +318,7 @@ where
 
     fn service_paint(&mut self, rp_id: &Label, view: &ServiceView) {
         let _ = rsk_ui::render_service(
-            &mut self.panel,
+            &mut self.frame(),
             &service_title(rp_id, view),
             view.nick.is_empty(),
             &view.accts[..view.n],
@@ -302,13 +332,15 @@ where
     /// three reads (the device is taken first, so the OATH unseal-walk and the `fs` borrow
     /// don't overlap). Borrow-safe like [`Self::load_rps`] — the worker is parked here.
     fn load_apps(&self) -> rsk_ui::AppsView {
-        let mkek = read_fused(self.keys.mkek_source);
-        let dev = self.keys.device(&mkek);
-        let mut fs = self.fs.borrow_mut();
+        let mkek = read_fused(self.cells.keys.mkek_source);
+        let dev = self.cells.keys.device(&mkek);
+        let mut fs = self.cells.fs.borrow_mut();
         let openpgp_keys = rsk_openpgp::info::read_info(&mut fs).key_count();
         let piv_slots = rsk_piv::info::read_info(&mut fs).populated();
-        let oath_codes =
-            rsk_oath::for_each_cred(&dev, &mut fs, |_| {}).min(u16::MAX as usize) as u16;
+        // A fused key that did not read past the latch unseals no credential to count.
+        let oath_codes = dev.map_or(0, |dev| {
+            rsk_oath::for_each_cred(&dev, &mut fs, |_| {}).min(u16::MAX as usize) as u16
+        });
         rsk_ui::AppsView {
             openpgp_keys,
             piv_slots,
@@ -322,7 +354,7 @@ where
     /// worker. Returns the next nav destination (`None` = back to idle Home).
     pub(super) fn run_apps(&mut self) -> Option<NavTab> {
         let view = self.load_apps();
-        let _ = rsk_ui::render_apps(&mut self.panel, &view);
+        let _ = rsk_ui::render_apps(&mut self.frame(), &view);
         self.shown = None;
         self.touch
             .wait_release(Instant::now(), Duration::from_millis(MENU_INACTIVITY_MS));
@@ -349,7 +381,7 @@ where
                     // Back from an applet: re-snapshot (a host op may have run while parked)
                     // and repaint the chooser.
                     let view = self.load_apps();
-                    let _ = rsk_ui::render_apps(&mut self.panel, &view);
+                    let _ = rsk_ui::render_apps(&mut self.frame(), &view);
                     self.shown = None;
                     self.touch.wait_release(Instant::now(), idle_limit);
                     last = Instant::now();
@@ -375,7 +407,7 @@ where
 
     /// Build the OpenPGP overview from the applet's plaintext metadata (no PIN / DEK).
     fn load_openpgp(&self) -> rsk_ui::OpenpgpView {
-        let mut fs = self.fs.borrow_mut();
+        let mut fs = self.cells.fs.borrow_mut();
         let info = rsk_openpgp::info::read_info(&mut fs);
         let mut slots = [rsk_ui::PgpSlotRow::default(); 3];
         for (i, s) in info.slots.iter().enumerate() {
@@ -401,7 +433,7 @@ where
 
     /// Build the OpenPGP card-holder detail (name / login / URL / language), all plaintext.
     fn load_openpgp_cardholder(&self) -> rsk_ui::CardholderView {
-        let mut fs = self.fs.borrow_mut();
+        let mut fs = self.cells.fs.borrow_mut();
         let ch = rsk_openpgp::info::read_cardholder(&mut fs);
         rsk_ui::CardholderView {
             name: Label::clamp(ch.name()),
@@ -414,7 +446,7 @@ where
 
     /// Build one OpenPGP key's detail (algorithm / touch / fingerprint).
     fn load_openpgp_key(&self, slot: usize) -> rsk_ui::PgpKeyView {
-        let mut fs = self.fs.borrow_mut();
+        let mut fs = self.cells.fs.borrow_mut();
         let s = rsk_openpgp::info::read_info(&mut fs).slots[slot];
         rsk_ui::PgpKeyView {
             slot: slot as u8,
@@ -432,7 +464,7 @@ where
     /// chooser, `Some(tab)` leaves the hub to that tab.
     fn run_openpgp(&mut self) -> Option<NavTab> {
         let view = self.load_openpgp();
-        let _ = rsk_ui::render_openpgp(&mut self.panel, &view);
+        let _ = rsk_ui::render_openpgp(&mut self.frame(), &view);
         self.shown = None;
         self.touch
             .wait_release(Instant::now(), Duration::from_millis(MENU_INACTIVITY_MS));
@@ -458,7 +490,7 @@ where
                     if self.asleep {
                         break None;
                     }
-                    let _ = rsk_ui::render_openpgp(&mut self.panel, &view);
+                    let _ = rsk_ui::render_openpgp(&mut self.frame(), &view);
                     self.shown = None;
                     self.touch.wait_release(Instant::now(), idle_limit);
                     last = Instant::now();
@@ -486,7 +518,7 @@ where
     /// button / a queued host command / inactivity all return to the overview.
     fn run_openpgp_key(&mut self, slot: usize) {
         let view = self.load_openpgp_key(slot);
-        let _ = rsk_ui::render_openpgp_key(&mut self.panel, &view);
+        let _ = rsk_ui::render_openpgp_key(&mut self.frame(), &view);
         self.shown = None;
         self.touch
             .wait_release(Instant::now(), Duration::from_millis(MENU_INACTIVITY_MS));
@@ -515,7 +547,7 @@ where
     /// power button / a queued host command / inactivity all return to the overview.
     fn run_openpgp_cardholder(&mut self) {
         let view = self.load_openpgp_cardholder();
-        let _ = rsk_ui::render_openpgp_cardholder(&mut self.panel, &view);
+        let _ = rsk_ui::render_openpgp_cardholder(&mut self.frame(), &view);
         self.shown = None;
         self.touch
             .wait_release(Instant::now(), Duration::from_millis(MENU_INACTIVITY_MS));
@@ -542,7 +574,7 @@ where
 
     /// Build the PIV overview from the applet's slot metadata (no PIN / management key).
     fn load_piv(&self) -> rsk_ui::PivView {
-        let mut fs = self.fs.borrow_mut();
+        let mut fs = self.cells.fs.borrow_mut();
         let info = rsk_piv::info::read_info(&mut fs);
         let mut slots = [rsk_ui::PivSlotRow::default(); 4];
         for (i, s) in info.slots.iter().enumerate() {
@@ -569,7 +601,7 @@ where
     /// Build one PIV slot's detail (algorithm / policies / origin / cert) by wire slot —
     /// any slot, primary or retired / F9.
     fn load_piv_slot(&self, slot: u8) -> rsk_ui::PivSlotView {
-        let mut fs = self.fs.borrow_mut();
+        let mut fs = self.cells.fs.borrow_mut();
         let s = rsk_piv::info::read_slot(&mut fs, slot);
         rsk_ui::PivSlotView {
             slot: s.slot,
@@ -586,7 +618,7 @@ where
     /// slot's detail. Mirrors [`Self::run_openpgp`].
     fn run_piv(&mut self) -> Option<NavTab> {
         let view = self.load_piv();
-        let _ = rsk_ui::render_piv(&mut self.panel, &view);
+        let _ = rsk_ui::render_piv(&mut self.frame(), &view);
         self.shown = None;
         self.touch
             .wait_release(Instant::now(), Duration::from_millis(MENU_INACTIVITY_MS));
@@ -613,7 +645,7 @@ where
                         break None;
                     }
                     let view = self.load_piv();
-                    let _ = rsk_ui::render_piv(&mut self.panel, &view);
+                    let _ = rsk_ui::render_piv(&mut self.frame(), &view);
                     self.shown = None;
                     self.touch.wait_release(Instant::now(), idle_limit);
                     last = Instant::now();
@@ -641,7 +673,7 @@ where
     /// reference (primary `0x9A…`, retired `0x82…0x95`, or F9).
     fn run_piv_slot(&mut self, slot: u8) {
         let view = self.load_piv_slot(slot);
-        let _ = rsk_ui::render_piv_slot(&mut self.panel, &view);
+        let _ = rsk_ui::render_piv_slot(&mut self.frame(), &view);
         self.shown = None;
         self.touch
             .wait_release(Instant::now(), Duration::from_millis(MENU_INACTIVITY_MS));
@@ -670,7 +702,7 @@ where
     /// trailing "Generate key" action row when a retired slot is free. Returns the kept count
     /// and the true total (slots + the optional action).
     fn load_piv_extra(&self, rows: &mut [rsk_ui::PivExtraRow], page: u16) -> (usize, u16) {
-        let mut fs = self.fs.borrow_mut();
+        let mut fs = self.cells.fs.borrow_mut();
         let mut slots = [rsk_piv::info::PivSlot::default(); rsk_piv::info::MAX_EXTRA_SLOTS];
         let nslots = rsk_piv::info::read_extra(&mut fs, &mut slots);
         let can_gen = rsk_piv::info::next_free_retired(&mut fs).is_some();
@@ -711,7 +743,7 @@ where
         let mut rows = [rsk_ui::PivExtraRow::default(); rsk_ui::PK_ROWS_MAX];
         let mut page: u16 = 0;
         let (mut n, mut total) = self.load_piv_extra(&mut rows, page);
-        let _ = rsk_ui::render_piv_extra(&mut self.panel, &rows[..n], page, total);
+        let _ = rsk_ui::render_piv_extra(&mut self.frame(), &rows[..n], page, total);
         self.shown = None;
         let idle_limit = Duration::from_millis(MENU_INACTIVITY_MS);
         self.touch.wait_release(Instant::now(), idle_limit);
@@ -726,12 +758,19 @@ where
                     break;
                 }
                 if let Some(k) = rsk_ui::hit_pager(p) {
-                    page = paged(page, total, k);
-                    let r = self.load_piv_extra(&mut rows, page);
-                    n = r.0;
-                    total = r.1;
-                    let _ = rsk_ui::render_piv_extra(&mut self.panel, &rows[..n], page, total);
-                    self.shown = None;
+                    let next_page = paged(page, total, k);
+                    if next_page != page {
+                        page = next_page;
+                        let r = self.load_piv_extra(&mut rows, page);
+                        n = r.0;
+                        total = r.1;
+                        let _ = rsk_ui::render_piv_extra_page(
+                            &mut self.damage_frame(),
+                            &rows[..n],
+                            page,
+                            total,
+                        );
+                    }
                     self.touch.wait_release(last, idle_limit);
                     last = Instant::now();
                     continue;
@@ -749,7 +788,7 @@ where
                     let r = self.load_piv_extra(&mut rows, page);
                     n = r.0;
                     total = r.1;
-                    let _ = rsk_ui::render_piv_extra(&mut self.panel, &rows[..n], page, total);
+                    let _ = rsk_ui::render_piv_extra(&mut self.frame(), &rows[..n], page, total);
                     self.shown = None;
                     self.touch.wait_release(Instant::now(), idle_limit);
                     last = Instant::now();
@@ -773,7 +812,7 @@ where
     fn run_piv_generate(&mut self) {
         let idle_limit = Duration::from_millis(MENU_INACTIVITY_MS);
         self.touch.wait_release(Instant::now(), idle_limit);
-        let Some(slot) = rsk_piv::info::next_free_retired(&mut self.fs.borrow_mut()) else {
+        let Some(slot) = rsk_piv::info::next_free_retired(&mut self.cells.fs.borrow_mut()) else {
             return;
         };
         // PIN gate first (when set) so the chooser doesn't flash behind the pad.
@@ -785,7 +824,7 @@ where
         };
         // A deliberate hold before the write.
         let _ = rsk_ui::render_piv_keygen_confirm(
-            &mut self.panel,
+            &mut self.frame(),
             slot,
             rsk_piv::info::algo_name(algo),
         );
@@ -833,7 +872,7 @@ where
     /// when the user left without choosing.
     fn piv_pick_algo(&mut self, slot: u8) -> Option<u8> {
         loop {
-            let _ = rsk_ui::render_piv_keygen_pick(&mut self.panel, slot);
+            let _ = rsk_ui::render_piv_keygen_pick(&mut self.frame(), slot);
             self.shown = None;
             match self.pick_row(rsk_ui::PIV_KEYGEN_PICK_TOP, rsk_ui::PIV_KEYGEN_PICK_ROWS) {
                 Pick::Leave | Pick::Back => return None,
@@ -844,7 +883,7 @@ where
                 // The RSA row: fall through to the size sub-picker.
                 Pick::Row(_) => {}
             }
-            let _ = rsk_ui::render_piv_keygen_rsa_pick(&mut self.panel, slot);
+            let _ = rsk_ui::render_piv_keygen_rsa_pick(&mut self.frame(), slot);
             self.shown = None;
             match self.pick_row(rsk_ui::PIV_KEYGEN_PICK_TOP, rsk_ui::PIV_RSA_PICK_ROWS) {
                 Pick::Leave => return None,
@@ -871,10 +910,12 @@ where
         };
         let Some(nbits) = rsa_nbits else {
             // EC / Ed25519 / X25519 are instant.
-            let mkek = read_fused(self.keys.mkek_source);
-            let dev = self.keys.device(&mkek);
-            let mut rng = self.rng.borrow_mut();
-            let mut fs = self.fs.borrow_mut();
+            let mkek = read_fused(self.cells.keys.mkek_source);
+            let Some(dev) = self.cells.keys.device(&mkek) else {
+                return false;
+            };
+            let mut rng = self.cells.rng.borrow_mut();
+            let mut fs = self.cells.fs.borrow_mut();
             return match rsk_piv::info::next_free_retired(&mut fs) {
                 Some(s) => {
                     rsk_piv::info::generate_slot_key(&dev, &mut fs, &mut *rng, s, algo).is_ok()
@@ -885,10 +926,12 @@ where
         let Some(key) = self.piv_search_rsa(nbits) else {
             return false;
         };
-        let mkek = read_fused(self.keys.mkek_source);
-        let dev = self.keys.device(&mkek);
-        let mut rng = self.rng.borrow_mut();
-        let mut fs = self.fs.borrow_mut();
+        let mkek = read_fused(self.cells.keys.mkek_source);
+        let Some(dev) = self.cells.keys.device(&mkek) else {
+            return false;
+        };
+        let mut rng = self.cells.rng.borrow_mut();
+        let mut fs = self.cells.fs.borrow_mut();
         match rsk_piv::info::next_free_retired(&mut fs) {
             Some(s) => rsk_piv::info::store_retired_rsa(&dev, &mut fs, &mut *rng, s, &key).is_ok(),
             None => false,
@@ -904,18 +947,20 @@ where
     fn piv_search_rsa(
         &mut self,
         nbits: usize,
-    ) -> Option<alloc::boxed::Box<rsk_openpgp::keys::RsaPrivateKey>> {
-        let _ = rsk_ui::render_piv_keygen_working(&mut self.panel);
+    ) -> Option<alloc::boxed::Box<rsk_openpgp::keys::RsaKey>> {
+        let _ = rsk_ui::render_piv_keygen_working(&mut self.frame());
         self.shown = None;
-        let mut rng = self.rng.borrow_mut();
-        let panel = &mut self.panel;
+        let mut rng = self.cells.rng.borrow_mut();
+        let Ui { panel, hooks, .. } = &mut *self.ui;
         let mut spin = rsk_ui::STATUS_ARC_START;
         let mut last_paint = Instant::now();
-        let hooks = &mut self.hooks;
         let mut tick = || {
             if last_paint.elapsed() >= Duration::from_millis(KEYGEN_SPIN_MS) {
                 spin = spin.wrapping_add(SPIN_STEP_DEG);
-                let _ = rsk_ui::render_status_arc(panel, StatusKind::Processing, spin);
+                assert!(
+                    rsk_ui::render_status_arc(panel, StatusKind::Processing, spin).is_ok(),
+                    "direct display presentation failed"
+                );
                 last_paint = Instant::now();
             }
         };
@@ -926,10 +971,12 @@ where
     /// and the true total. Each credential is device-unsealed inside the enumerator (the
     /// display never holds the secret); borrow-safe like [`Self::load_rps`].
     fn load_oath(&self, rows: &mut [rsk_ui::OathRow], page: u16) -> (usize, u16) {
-        let mkek = read_fused(self.keys.mkek_source);
-        let dev = self.keys.device(&mkek);
+        let mkek = read_fused(self.cells.keys.mkek_source);
+        let Some(dev) = self.cells.keys.device(&mkek) else {
+            return (0, 0);
+        };
         let offset = page as usize * rsk_ui::PK_ROWS_MAX;
-        let mut fs = self.fs.borrow_mut();
+        let mut fs = self.cells.fs.borrow_mut();
         let mut idx = 0usize;
         let mut n = 0usize;
         let total = rsk_oath::for_each_cred(&dev, &mut fs, |c| {
@@ -953,7 +1000,7 @@ where
         let mut rows = [rsk_ui::OathRow::default(); rsk_ui::PK_ROWS_MAX];
         let mut page: u16 = 0;
         let (mut n, mut total) = self.load_oath(&mut rows, page);
-        let _ = rsk_ui::render_oath(&mut self.panel, &rows[..n], page, total);
+        let _ = rsk_ui::render_oath(&mut self.frame(), &rows[..n], page, total);
         self.shown = None;
         self.touch
             .wait_release(Instant::now(), Duration::from_millis(MENU_INACTIVITY_MS));
@@ -969,12 +1016,19 @@ where
                     break None;
                 }
                 if let Some(k) = rsk_ui::hit_pager(p) {
-                    page = paged(page, total, k);
-                    let r = self.load_oath(&mut rows, page);
-                    n = r.0;
-                    total = r.1;
-                    let _ = rsk_ui::render_oath(&mut self.panel, &rows[..n], page, total);
-                    self.shown = None;
+                    let next_page = paged(page, total, k);
+                    if next_page != page {
+                        page = next_page;
+                        let r = self.load_oath(&mut rows, page);
+                        n = r.0;
+                        total = r.1;
+                        let _ = rsk_ui::render_oath_page(
+                            &mut self.damage_frame(),
+                            &rows[..n],
+                            page,
+                            total,
+                        );
+                    }
                     self.touch.wait_release(last, idle_limit);
                     last = Instant::now();
                     continue;
@@ -988,7 +1042,7 @@ where
                     let r = self.load_oath(&mut rows, page);
                     n = r.0;
                     total = r.1;
-                    let _ = rsk_ui::render_oath(&mut self.panel, &rows[..n], page, total);
+                    let _ = rsk_ui::render_oath(&mut self.frame(), &rows[..n], page, total);
                     self.shown = None;
                     self.touch.wait_release(Instant::now(), idle_limit);
                     last = Instant::now();
@@ -1016,9 +1070,11 @@ where
     /// Build one OATH credential's detail by its global list position. Re-enumerates (the
     /// display holds no secret), clamps the picked credential's metadata for display.
     fn load_oath_cred(&self, idx: usize) -> rsk_ui::OathDetailView {
-        let mkek = read_fused(self.keys.mkek_source);
-        let dev = self.keys.device(&mkek);
-        let mut fs = self.fs.borrow_mut();
+        let mkek = read_fused(self.cells.keys.mkek_source);
+        let Some(dev) = self.cells.keys.device(&mkek) else {
+            return rsk_ui::OathDetailView::default();
+        };
+        let mut fs = self.cells.fs.borrow_mut();
         let mut view = rsk_ui::OathDetailView::default();
         let mut i = 0usize;
         rsk_oath::for_each_cred(&dev, &mut fs, |c| {
@@ -1041,7 +1097,7 @@ where
     /// power button / a queued host command / inactivity all return to the list.
     fn run_oath_cred(&mut self, idx: usize) {
         let view = self.load_oath_cred(idx);
-        let _ = rsk_ui::render_oath_cred(&mut self.panel, &view);
+        let _ = rsk_ui::render_oath_cred(&mut self.frame(), &view);
         self.shown = None;
         self.touch
             .wait_release(Instant::now(), Duration::from_millis(MENU_INACTIVITY_MS));
@@ -1069,7 +1125,7 @@ where
     /// Repaint the Passkeys list (a full-frame paint) and mark the panel for the ambient
     /// loop to refresh once the tab closes.
     fn render_list(&mut self, rows: &[RpRow], page: u16, total: u16) {
-        let _ = rsk_ui::render_passkeys_list(&mut self.panel, rows, page, total);
+        let _ = rsk_ui::render_passkeys_list(&mut self.frame(), rows, page, total);
         self.shown = None;
     }
 
@@ -1077,10 +1133,12 @@ where
     /// the kept count and the true total. Reads + decrypts from the shared store; the
     /// seed is loaded and zeroized inside the enumerator (the display never holds it).
     fn load_rps(&self, rows: &mut [RpRow], hashes: &mut [[u8; 32]], page: u16) -> (usize, u16) {
-        let mkek = read_fused(self.keys.mkek_source);
-        let dev = self.keys.device(&mkek);
+        let mkek = read_fused(self.cells.keys.mkek_source);
+        let Some(dev) = self.cells.keys.device(&mkek) else {
+            return (0, 0);
+        };
         let offset = page as usize * rsk_ui::PK_ROWS_MAX;
-        let mut store = self.fs.borrow_mut();
+        let mut store = self.cells.fs.borrow_mut();
         let mut idx = 0usize;
         let mut n = 0usize;
         let total = rsk_fido::passkeys::for_each_rp(&dev, &mut *store, |rp| {
@@ -1111,15 +1169,17 @@ where
     /// entry marks the session boundary and older rows show no time (no wall clock).
     /// Borrow-safe like [`Self::load_rps`] (the worker is parked while this modal runs).
     fn load_events(&self, rows: &mut [AuditRow], page: u16) -> (usize, u16) {
-        let mkek = read_fused(self.keys.mkek_source);
-        let dev = self.keys.device(&mkek);
+        let mkek = read_fused(self.cells.keys.mkek_source);
+        let Some(dev) = self.cells.keys.device(&mkek) else {
+            return (0, 0);
+        };
         // Cap the live clock at the journal's own resolution: `build_entry` saturates the
         // stored `uptime_ms` to `u32::MAX`, so after ~49.7 days of continuous uptime both
         // sides saturate together and a just-logged event still reads "now" rather than a
         // delta measured from the saturation point.
         let now_ms = self.hooks.attach_elapsed_ms().min(u32::MAX as u64);
         let offset = page as usize * rsk_ui::PK_ROWS_MAX;
-        let mut store = self.fs.borrow_mut();
+        let mut store = self.cells.fs.borrow_mut();
         let mut idx = 0usize;
         let mut n = 0usize;
         let mut current_session = true;
@@ -1162,11 +1222,12 @@ where
         // marker `journal::is_enabled` keys off and let the screen tell an idle journal
         // from one that was never running. Fixed here: only the host can toggle it.
         let logging = self
+            .cells
             .fs
             .borrow_mut()
             .has_data(rsk_fido::consts::EF_AUDIT_ENABLED);
         let (mut n, mut total) = self.load_events(&mut rows, page);
-        let _ = rsk_ui::render_audit_log(&mut self.panel, &rows[..n], page, total, logging);
+        let _ = rsk_ui::render_audit_log(&mut self.frame(), &rows[..n], page, total, logging);
         self.shown = None;
         let idle_limit = Duration::from_millis(MENU_INACTIVITY_MS);
         self.touch.wait_release(Instant::now(), idle_limit);
@@ -1181,13 +1242,20 @@ where
                     return;
                 }
                 if let Some(k) = rsk_ui::hit_pager(p) {
-                    page = paged(page, total, k);
-                    let r = self.load_events(&mut rows, page);
-                    n = r.0;
-                    total = r.1;
-                    let _ =
-                        rsk_ui::render_audit_log(&mut self.panel, &rows[..n], page, total, logging);
-                    self.shown = None;
+                    let next_page = paged(page, total, k);
+                    if next_page != page {
+                        page = next_page;
+                        let r = self.load_events(&mut rows, page);
+                        n = r.0;
+                        total = r.1;
+                        let _ = rsk_ui::render_audit_page(
+                            &mut self.damage_frame(),
+                            &rows[..n],
+                            page,
+                            total,
+                            logging,
+                        );
+                    }
                     self.touch.wait_release(last, idle_limit);
                     last = Instant::now();
                     continue;
@@ -1205,3 +1273,19 @@ where
 #[cfg(test)]
 #[path = "applets_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "applets_browse_tests.rs"]
+mod browse_tests;
+
+#[cfg(test)]
+#[path = "applets_keygen_tests.rs"]
+mod keygen_tests;
+
+#[cfg(test)]
+#[path = "applets_passkeys_tests.rs"]
+mod passkeys_tests;
+
+#[cfg(test)]
+#[path = "applets_audit_tests.rs"]
+mod audit_tests;

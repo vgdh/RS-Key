@@ -8,9 +8,8 @@ publish = false
 # The FIDO2 (CTAP2) + U2F (CTAP1) applet. Pure and host-testable: device seed /
 # serial / RNG and flash come from the caller.
 
-# `cfg(kani)` guards the proof harnesses (set by `cargo kani`, unknown to rustc).
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+[lints]
+workspace = true
 
 [dependencies]
 minicbor = { workspace = true }
@@ -24,23 +23,33 @@ rsk-ec = { workspace = true }
 rsk-crypto = { workspace = true }
 rsk-fs = { workspace = true }
 rsk-led = { workspace = true }
-rsk-mgmt = { workspace = true }
-rsk-rescue = { workspace = true }
+rsk-devconf = { workspace = true }
+rsk-phy = { workspace = true }
 rsk-sdk = { workspace = true }
-sha2 = { workspace = true }
+# The seed, every key derived from it and the PIN-protocol secrets held in a
+# type that wipes itself; `zeroize` stays for the session state wiped in place.
+rsk-secret = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
 minicbor = { workspace = true }
 rsk-fs = { workspace = true, features = ["test-util"] }
+# `rsk_devconf::raw` — the EF_DEV_CONF fid and tag vocabulary, so the fault tests
+# can plant and read back the record CONFIG_WRITE's merge runs over. Already a
+# dependency; this only turns on its test surface.
+rsk-devconf = { workspace = true, features = ["test-util"] }
 
 [features]
-# Kani cannot model the inline asm behind `cpufeatures`' runtime CPU
-# detection, so a harness that hashes reaches `__cpuid_count` and fails as
-# "unsupported construct". Only `scripts/kani.sh` turns this on; the firmware
-# never does, because forcing the soft backend swaps sha2's XIP-cache-sized
-# compressor for its ~28 KB unrolled one and moves the image (measured).
-kani-soft = ["sha2/force-soft", "rsk-crypto/kani-soft"]
+# `FidoState::establish_mse_for_test`, for the fuzz targets that start past the
+# MSE handshake. Never in the firmware: it installs a channel key.
+test-util = []
+# Verification-only α/domain/table surface used by the emulator trace and the
+# phase-5 Kani bridge. Additive and never enabled by the shipping firmware.
+assurance-trace = []
+# `scripts/kani.sh` only: forwards to the dependency that carries the switch.
+# What it buys, and why the firmware must never turn it on, is in
+# `crates/rsk-crypto/Cargo.toml`.
+kani-soft = ["rsk-crypto/kani-soft"]
 # Advertise ML-DSA-44 (-48) in getInfo `algorithms` (0x0A). OFF by default:
 # shipped Firefoxes (authenticator-rs before 2026-06-02) hard-fail the whole
 # getInfo parse on an unknown COSE id. The PQC capability itself is always on —
@@ -115,3 +124,9 @@ largeblob-ext = []
 # inputs so `firmware --features bench` can time them via the RP2350 timer and
 # report a robust median/MAD + a cold-cache sample. See `rsk bench`.
 bench = []
+# Yubico's `previewSign` WebAuthn extension (draft v4, the shape python-fido2
+# 2.2.1 speaks): a credential gets an ARKG-P256 signing seed and signs RP data
+# (ESP256-split-ARKG). OFF by default — the default build compiles none of it and
+# getInfo does not advertise it. Experimental, a draft with placeholder COSE ids;
+# the deviations from it are in docs/guides/fido2.md. Build `--features preview-sign`.
+preview-sign = []

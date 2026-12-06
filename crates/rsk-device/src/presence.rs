@@ -45,9 +45,9 @@ const POLL_MS: u64 = 16;
 
 const US_PER_MS: u64 = 1_000;
 
-/// Neutral wait result, mapped to each applet's own `Presence` enum by the
-/// backend. The button has no "declined" gesture; `Cancelled` comes from a
-/// transport-scoped cancel observed mid-wait.
+/// Neutral wait result, mapped to `rsk_sdk::Presence` by the backend — and a
+/// `Cancelled` only survives that mapping on the ceremony ask. The button has no
+/// "declined" gesture; `Cancelled` is a transport-scoped cancel seen mid-wait.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Outcome {
     Confirmed,
@@ -101,11 +101,17 @@ impl Arbiter {
     /// dispatch, `SCOPE_NONE` between them so an on-panel ceremony is nobody's
     /// to cancel.
     pub fn set_wait_scope(&self, scope: u8) {
+        // Retire the old scope before clearing its cancel, so an interrupt
+        // cannot leave a FIDO cancellation for the next local ceremony.
         self.wait_scope.store(scope, Ordering::Release);
+        #[cfg(test)]
+        tests::interrupt_scope_change(self);
+        self.cancel_requested.store(false, Ordering::Release);
     }
 
     /// Is a touch pending *for `scope`*? Every transport hook needs the
     /// conjunction, never the bare flag.
+    /// Refines `RSKeySecurityState!NoCrossTransportTouchConsumption` — SEC-FIDO-002.
     pub fn pending_for(&self, scope: u8) -> bool {
         self.up_pending.load(Ordering::Acquire) && self.wait_scope.load(Ordering::Acquire) == scope
     }
@@ -113,6 +119,7 @@ impl Arbiter {
     /// The CTAPHID cancel hook: request that an in-flight touch wait be
     /// abandoned. Only ever ends a FIDO ceremony — the wait it aborts must be
     /// the one the cancelling channel owns.
+    /// Refines `RSKeySecurityState!NoCrossTransportTouchConsumption` — SEC-FIDO-002.
     pub fn request_cancel(&self) {
         if self.wait_scope.load(Ordering::Acquire) == SCOPE_FIDO {
             self.cancel_requested.store(true, Ordering::Release);
@@ -123,6 +130,7 @@ impl Arbiter {
     /// that aborts (`0x8f`), or a new frame — a YubiKey lets either supersede
     /// the wait, and without that every later command reads "would block" until
     /// the wait times out.
+    /// Refines `RSKeySecurityState!NoCrossTransportTouchConsumption` — SEC-FIDO-002.
     pub fn cancel_otp_wait(&self) {
         if self.wait_scope.load(Ordering::Acquire) == SCOPE_OTP {
             self.cancel_requested.store(true, Ordering::Relaxed);
@@ -188,15 +196,15 @@ impl ButtonWait {
     /// The caller owns the touch indicator: the LED is switched before this and
     /// restored after, so nothing here needs to know a board has one.
     pub fn wait<B: Board>(&mut self, arb: &Arbiter, board: &mut B) -> Outcome {
-        // Drop any cancel left from an earlier (already-finished) request so
-        // this wait starts clean.
-        arb.set_cancel_requested(false);
         arb.set_up_pending(true);
         let start = board.now_us();
         let timeout_us = arb.timeout_ms() as u64 * US_PER_MS;
         // Wait for a press; a scoped cancel aborts it, and with neither before
         // the timeout it times out.
         let result = loop {
+            if arb.cancel_requested() {
+                break Outcome::Cancelled;
+            }
             if board.pressed() {
                 // A press the previous ceremony already consumed is not consent
                 // for this one; it stays spent until the finger actually lifts.

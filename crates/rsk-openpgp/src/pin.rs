@@ -8,8 +8,9 @@
 use zeroize::Zeroize;
 
 use rsk_crypto::{Device, PinKdf};
-use rsk_fs::{Fs, KeyFid, Sealed, Storage};
+use rsk_fs::{Fs, KeyFid, Rearmed, Sealed, Storage};
 use rsk_sdk::Sw;
+use rsk_secret::Secret;
 
 use crate::Rng;
 use crate::consts::*;
@@ -62,29 +63,57 @@ impl Session {
         }
     }
 
+    /// Re-point the standing PW1/PW3 sessions at reference values that were just
+    /// re-seeded underneath them ([`crate::kdf::put_kdf`]).
+    ///
+    /// The access statuses are deliberately left alone — a YubiKey 5.7.4 keeps
+    /// them across a KDF-DO write (measured: `PUT DATA 5E` straight after
+    /// `PUT DATA F9`, no re-VERIFY, answers `9000`). Ours cannot simply keep them
+    /// too: the session key a VERIFY derived is the one that opens the DEK, and
+    /// the re-seed has just sealed it under a different password. So the status
+    /// survives and the key it carries is replaced.
+    pub(crate) fn adopt_reseeded(&mut self, pw1: &Secret<[u8; 32]>, pw3: &Secret<[u8; 32]>) {
+        self.session_pw1.copy_from_slice(pw1.expose());
+        self.session_pw3.copy_from_slice(pw3.expose());
+    }
+
     /// Clear all auth state (applet deselect) and restore the default MSE key
-    /// slots.
+    /// slots. The assignment drops the old session in place, so its `Drop` wipes
+    /// the keys, and a field added later is reset by the `new` it must join.
     pub fn reset(&mut self) {
-        self.has_pw1 = false;
-        self.has_pw2 = false;
-        self.has_pw3 = false;
-        self.has_rc = false;
-        self.algo_dec = EF_ALGO_PRIV2;
-        self.pk_dec = EF_PK_DEC;
-        self.algo_aut = EF_ALGO_PRIV3;
-        self.pk_aut = EF_PK_AUT;
-        self.cert_occ = 0;
-        self.session_pw1.zeroize();
-        self.session_pw3.zeroize();
-        self.session_rc.zeroize();
+        *self = Self::new();
     }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.session_pw1.zeroize();
-        self.session_pw3.zeroize();
-        self.session_rc.zeroize();
+        // Every field is named: a new one does not compile until someone decides
+        // whether it is a secret.
+        let Self {
+            has_pw1: _,
+            has_pw2: _,
+            has_pw3: _,
+            has_rc: _,
+            algo_dec: _,
+            pk_dec: _,
+            algo_aut: _,
+            pk_aut: _,
+            cert_occ: _,
+            session_pw1,
+            session_pw3,
+            session_rc,
+        } = self;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the session keys live in the Session between commands; its drop is their wipe point, reset's included"
+        )]
+        {
+            session_pw1.zeroize();
+            session_pw3.zeroize();
+            session_rc.zeroize();
+        }
+        #[cfg(test)]
+        tests::observe_drop(session_pw1, session_pw3, session_rc);
     }
 }
 
@@ -93,25 +122,44 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     rsk_crypto::ct_eq(a, b)
 }
 
-/// Decrement the PIN's retry counter in EF_PW_PRIV. Returns the remaining
-/// tries, or `Err` when blocked.
-fn pin_wrong_retry<S: Storage>(fs: &mut Fs<S>, fid: u16) -> Result<u8, ()> {
+/// Charge one attempt against PIN `fid`'s retry counter in EF_PW_PRIV, then read
+/// the counter back before trusting it. `Ok(0)` = the last try was just spent.
+///
+/// Charged BEFORE the comparison, as `rsk-piv`'s `check_ref`, `rsk-fido`'s
+/// `spend_and_verify_pin_hash` and `rsk-oath`'s `spend_and_match_otp_pin` do. This
+/// counter is the applet's only rate limit — unlike clientPIN there is no per-boot
+/// soft lock — so charging after the comparison left a window where a program that
+/// silently did not land answered `63Cx` to a wrong password with the counter
+/// frozen: guesses at one power cycle apiece. The read-back does not close that on
+/// its own, because on a full counter the success path rewrites the value it
+/// already holds. The cost is that a cut here spends a try the holder did not use,
+/// which is the direction to fail in.
+/// Refines `RSKeyRetryLattice!WrongAttemptIsCharged` — SEC-LAT-002.
+fn spend_pin_retry<S: Storage>(fs: &mut Fs<S>, fid: u16) -> Result<u8, Sw> {
     let mut pw = [0u8; 8];
     // `Fs::read` reports the record's *stored* length, not what it copied, so a
-    // longer record would panic the `&pw[..n]` write-back — and a panic-halt image
-    // never comes back. Clamp at every EF_PW_PRIV site, as `check_pin` does.
-    let n = fs.read(EF_PW_PRIV, &mut pw).ok_or(())?.min(pw.len());
+    // full stored length can exceed the copied bytes. Keep every write-back within
+    // the bytes read, as `check_pin` does.
+    let n = fs
+        .read(EF_PW_PRIV, &mut pw)
+        .ok_or(Sw::MEMORY_FAILURE)?
+        .min(pw.len());
     let idx = pw_retry_idx(fid);
-    if idx >= n || pw[idx] == 0 {
-        return Err(());
+    if idx >= n {
+        return Err(Sw::MEMORY_FAILURE);
     }
-    pw[idx] -= 1;
-    let remaining = pw[idx];
-    fs.put(EF_PW_PRIV, &pw[..n]).map_err(|_| ())?;
-    if remaining == 0 {
-        Err(())
-    } else {
-        Ok(remaining)
+    let retry = pw.get_mut(idx).ok_or(Sw::MEMORY_FAILURE)?;
+    if *retry == 0 {
+        return Err(Sw::PIN_BLOCKED);
+    }
+    *retry -= 1;
+    let remaining = *retry;
+    fs.put(EF_PW_PRIV, pw.get(..n).ok_or(Sw::MEMORY_FAILURE)?)
+        .map_err(|_| Sw::MEMORY_FAILURE)?;
+    let mut back = [0u8; 8];
+    match fs.read(EF_PW_PRIV, &mut back) {
+        Some(m) if idx < m.min(back.len()) && back.get(idx) == Some(&remaining) => Ok(remaining),
+        _ => Err(Sw::MEMORY_FAILURE),
     }
 }
 
@@ -132,11 +180,13 @@ fn pin_reset_retries<S: Storage>(fs: &mut Fs<S>, fid: u16, force: bool) -> Resul
     if idx >= n || slot >= rn {
         return Err(Sw::MEMORY_FAILURE);
     }
-    if pw[idx] == 0 && !force {
+    let retry = pw.get_mut(idx).ok_or(Sw::MEMORY_FAILURE)?;
+    if *retry == 0 && !force {
         return Err(Sw::PIN_BLOCKED);
     }
-    pw[idx] = retr[slot];
-    fs.put(EF_PW_PRIV, &pw[..n]).map_err(|_| Sw::MEMORY_FAILURE)
+    *retry = *retr.get(slot).ok_or(Sw::MEMORY_FAILURE)?;
+    fs.put(EF_PW_PRIV, pw.get(..n).ok_or(Sw::MEMORY_FAILURE)?)
+        .map_err(|_| Sw::MEMORY_FAILURE)
 }
 
 /// Set PIN `fid`'s retry counter in EF_PW_PRIV to an explicit value. Used to
@@ -151,13 +201,14 @@ fn set_pin_retry_counter<S: Storage>(fs: &mut Fs<S>, fid: u16, value: u8) -> Res
     if idx >= n {
         return Err(Sw::MEMORY_FAILURE);
     }
-    pw[idx] = value;
-    fs.put(EF_PW_PRIV, &pw[..n]).map_err(|_| Sw::MEMORY_FAILURE)
+    *pw.get_mut(idx).ok_or(Sw::MEMORY_FAILURE)? = value;
+    fs.put(EF_PW_PRIV, pw.get(..n).ok_or(Sw::MEMORY_FAILURE)?)
+        .map_err(|_| Sw::MEMORY_FAILURE)
 }
 
-/// Drop the access status of the reference `check_pin` was comparing. Keyed on
-/// `fid`, never on `p2`: RESET RETRY COUNTER checks `EF_RC` while passing
-/// `p2 = 0x81`, and a wrong resetting code must leave PW1.81 standing.
+/// Refines `RSKeyAppletSeams!NoStatusAfterARefusedAuth` — SEC-SEAM-002.
+/// Drop the compared reference's status by `fid`, never `p2`: RESET RETRY checks
+/// `EF_RC` with `p2 = 0x81`, and a wrong resetting code leaves PW1.81 standing.
 fn clear_access_status(sess: &mut Session, fid: u16, p2: u8) {
     if fid == EF_PW1 {
         if p2 == PW1_MODE81 {
@@ -172,8 +223,10 @@ fn clear_access_status(sess: &mut Session, fid: u16, p2: u8) {
 
 /// Verify `data` against the stored verifier of PIN `fid`. On success resets
 /// the retry counter and sets the matching `has_pw*` flag + session key; on
-/// failure decrements the counter, clears that reference's access status and
-/// returns `63 Cx` / blocked.
+/// failure clears that reference's access status and returns `63 Cx` / blocked.
+/// The attempt is charged before the comparison and given back on success.
+/// Refines `RSKeyRetryLattice!NoAuthWhenBlocked` — SEC-LAT-001.
+/// Refines `RSKeyRetryLattice!WrongAttemptIsCharged` — SEC-LAT-002.
 pub fn check_pin<S: Storage>(
     dev: &Device,
     fs: &mut Fs<S>,
@@ -197,7 +250,7 @@ pub fn check_pin<S: Storage>(
     if let Some(n) = fs.read(EF_PW_PRIV, &mut pw) {
         let n = n.min(pw.len());
         let idx = pw_retry_idx(fid);
-        if idx < n && pw[idx] == 0 {
+        if idx < n && pw.get(idx) == Some(&0) {
             return Sw::PIN_BLOCKED;
         }
     }
@@ -211,16 +264,25 @@ pub fn check_pin<S: Storage>(
     if size - off != 32 {
         return Sw::CONDITIONS_NOT_SATISFIED;
     }
+    // Charged here, after the record reads above, so a card-state fault still costs
+    // nothing and only a real comparison is charged. See `spend_pin_retry`.
+    let remaining = match spend_pin_retry(fs, fid) {
+        Ok(left) => left,
+        Err(sw) => return sw,
+    };
+    let Some(stored_verifier) = rec.get(off..off + 32) else {
+        return Sw::CONDITIONS_NOT_SATISFIED;
+    };
     let verifier = dev.pin_derive_verifier(data);
-    if !ct_eq(&rec[off..off + 32], &verifier) {
+    if !ct_eq(stored_verifier, verifier.expose()) {
         // kbase-migration fallback: a verifier stored before the OTP key was
         // provisioned. A match under the pre-OTP arm is the correct PIN — re-wrap
-        // this PIN's DEK copy and re-store the verifier under the OTP generation,
-        // without burning a retry.
+        // this PIN's DEK copy and re-store the verifier under the OTP generation;
+        // the attempt charged above is given back by the success path below.
         let migrated = dev.otp_key.is_some()
             && ct_eq(
-                &rec[off..off + 32],
-                &dev.without_otp().pin_derive_verifier(data),
+                stored_verifier,
+                dev.without_otp().pin_derive_verifier(data).expose(),
             );
         if !migrated {
             // §4.2's list of what invalidates an access status omits a failed
@@ -228,16 +290,21 @@ pub fn check_pin<S: Storage>(
             // reference here — in VERIFY and CHANGE alike — so a wrong password
             // stops PSO:CDS and the admin surface instead of leaving them open.
             clear_access_status(sess, fid, p2);
-            return match pin_wrong_retry(fs, fid) {
-                Ok(retries) => Sw::retries(retries),
-                Err(()) => Sw::PIN_BLOCKED,
+            // 6982 where OpenPGP 3.4 §7.2.2 says 63Cx: a YubiKey 5.8.0's answer, the
+            // one yubikit reads as a wrong PIN. The count stays on the empty VERIFY.
+            return if remaining == 0 {
+                Sw::PIN_BLOCKED
+            } else {
+                Sw::SECURITY_STATUS_NOT_SATISFIED
             };
         }
         if let Err(sw) = migrate_pin_kbase(dev, fs, rng, fid, data) {
             return sw;
         }
     }
-    if let Err(sw) = pin_reset_retries(fs, fid, false) {
+    // The attempt is given back. `force`, because the charge above can have taken
+    // the counter to zero on a last try that turned out to be the right password.
+    if let Err(sw) = pin_reset_retries(fs, fid, true) {
         return sw;
     }
     // PW1.81 (PSO:CDS), PW1.82 (DECIPHER/INTERNAL AUTH) and PW3 are INDEPENDENT
@@ -250,10 +317,12 @@ pub fn check_pin<S: Storage>(
         } else {
             sess.has_pw2 = true;
         }
-        sess.session_pw1 = dev.pin_derive_session(data);
+        sess.session_pw1
+            .copy_from_slice(dev.pin_derive_session(data).expose());
     } else if fid == EF_PW3 {
         sess.has_pw3 = true;
-        sess.session_pw3 = dev.pin_derive_session(data);
+        sess.session_pw3
+            .copy_from_slice(dev.pin_derive_session(data).expose());
     }
     Sw::OK
 }
@@ -277,40 +346,59 @@ fn migrate_pin_kbase<S: Storage>(
         EF_RC => EF_DEK_RC,
         _ => return Err(Sw::EXEC_ERROR),
     };
+    // This migration is lazy — it runs on the first VERIFY, long after the boot-time
+    // at-rest scrub latched. Both writes below are appends, so the pre-OTP DEK copy
+    // and the pre-OTP verifier end up superseded but still readable in a flash dump,
+    // and both are rooted in the *public* chip serial (so the verifier is
+    // brute-forceable offline). Re-arm the scrub AHEAD of them and gate them on it:
+    // the re-arm is its own append, so a reset between the two keeps whichever landed,
+    // and a medium that refuses it reaches the losing state with no reset at all.
+    let rearmed = rsk_fs::request_rescrub(fs).map_err(|_| Sw::MEMORY_FAILURE)?;
     let mut blob = [0u8; DEK_FILE_SIZE];
-    if let Some(n) = fs.read_key(dek_fid, &mut blob).map(|n| n.min(blob.len())) {
+    // `try_read_key`: a read this medium could not serve is not a copy that was
+    // never written. Skipping the re-wrap and storing the verifier anyway leaves a
+    // PIN that verifies forever over a DEK nothing can open — `6A00` on every
+    // operation, with TERMINATE DF the only way back.
+    let copy = fs
+        .try_read_key(dek_fid, &mut blob)
+        .map_err(|_| Sw::MEMORY_FAILURE)?;
+    if let Some(n) = copy.map(|n| n.min(blob.len())) {
         if n < 1 || blob[0] != DEK_FORMAT_V3 {
             return Err(Sw::EXEC_ERROR);
         }
         let old = dev.without_otp();
         let mut old_session = old.pin_derive_session(pin);
-        let mut dek = [0u8; DEK_SIZE];
+        let mut dek = Secret::<[u8; DEK_SIZE]>::zeroed();
         let opened_old = old
-            .decrypt_with_aad(&old_session, &blob[1..n], PinKdf::V2, &mut dek)
+            .decrypt_with_aad(
+                old_session.expose(),
+                blob.get(1..n).ok_or(Sw::EXEC_ERROR)?,
+                PinKdf::V2,
+                dek.expose_mut(),
+            )
             .is_ok();
-        old_session.zeroize();
+        old_session.wipe();
         if opened_old {
-            let r = rewrap_dek(dev, fs, rng, dek_fid, pin, &dek);
-            dek.zeroize();
+            let r = rewrap_dek(dev, fs, rng, dek_fid, pin, dek.expose(), &rearmed);
+            dek.wipe();
             r?;
         } else {
             // Crash recovery: an earlier attempt re-wrapped the DEK but died
             // before the verifier write — the copy must open under the OTP
             // generation, else the blob is corrupt and we fail closed.
             let mut session = dev.pin_derive_session(pin);
-            let r = dev.decrypt_with_aad(&session, &blob[1..n], PinKdf::V2, &mut dek);
-            session.zeroize();
-            dek.zeroize();
+            let r = dev.decrypt_with_aad(
+                session.expose(),
+                blob.get(1..n).ok_or(Sw::EXEC_ERROR)?,
+                PinKdf::V2,
+                dek.expose_mut(),
+            );
+            session.wipe();
+            dek.wipe();
             r.map_err(|_| Sw::EXEC_ERROR)?;
         }
     }
-    store_verifier(dev, fs, fid, pin)?;
-    // This migration is lazy — it runs on the first VERIFY, long after the boot-time
-    // at-rest scrub latched. Both writes above are appends, so the pre-OTP DEK copy and
-    // the pre-OTP verifier are now superseded but still readable in a flash dump, and
-    // both are rooted in the *public* chip serial (so the verifier is brute-forceable
-    // offline). Re-arm the scrub so the next boot reclaims their pages.
-    rsk_fs::request_rescrub(fs);
+    store_verifier(dev, fs, fid, pin, Some(&rearmed))?;
     Ok(())
 }
 
@@ -321,7 +409,7 @@ pub fn load_dek<S: Storage>(
     dev: &Device,
     fs: &mut Fs<S>,
     sess: &Session,
-    out: &mut [u8; DEK_SIZE],
+    out: &mut Secret<[u8; DEK_SIZE]>,
 ) -> Result<(), Sw> {
     let (fid, key) = if sess.has_pw1 || sess.has_pw2 {
         (EF_DEK_PW1, &sess.session_pw1)
@@ -340,9 +428,10 @@ pub fn load_dek<S: Storage>(
             let n = n.min(blob.len());
             n >= 1
                 && blob[0] == DEK_FORMAT_V3
-                && dev
-                    .decrypt_with_aad(key, &blob[1..n], PinKdf::V2, out)
-                    .is_ok()
+                && blob.get(1..n).is_some_and(|payload| {
+                    dev.decrypt_with_aad(key, payload, PinKdf::V2, out.expose_mut())
+                        .is_ok()
+                })
         }
         // Absent, not merely unopenable. `EF_DEK_RC` legitimately does not exist
         // until a reset code is set, so the very first PUT DATA 0xD3 can tear
@@ -361,8 +450,12 @@ pub fn load_dek<S: Storage>(
         if let Some(stage) = stage_fid(fid)
             && fs.has_key(stage)
         {
-            let _ = fs.delete_key(stage);
-            rsk_fs::request_rescrub(fs);
+            // The re-arm leads, as at every lazy re-key: a tombstone is an append
+            // like any other. A refused one skips this retirement rather than failing
+            // the load — it is already best-effort, and a later load retries it.
+            if let Ok(rearmed) = rsk_fs::request_rescrub(fs) {
+                let _ = fs.delete_key_over(stage, Some(&rearmed));
+            }
         }
         return Ok(());
     }
@@ -387,7 +480,7 @@ fn stage_fid(dek_fid: KeyFid) -> Option<KeyFid> {
 /// accepted less than a recovery does would write a short or corrupt blob over
 /// the live copy and then delete the only thing that could have restored it.
 fn staged_is_for(staged: &[u8], dek_fid: KeyFid) -> bool {
-    staged.len() >= 3 && staged[0] == dek_fid.get() as u8 && staged[1] == DEK_FORMAT_V3
+    matches!(staged, [target, DEK_FORMAT_V3, _, ..] if u16::from(*target) == dek_fid.get() & 0xff)
 }
 
 /// Complete an interrupted PIN update from its staging slot: open the staged copy
@@ -398,46 +491,58 @@ fn recover_staged_dek<S: Storage>(
     fs: &mut Fs<S>,
     fid: KeyFid,
     key: &[u8; 32],
-    out: &mut [u8; DEK_SIZE],
+    out: &mut Secret<[u8; DEK_SIZE]>,
 ) -> Result<(), Sw> {
     let stage = stage_fid(fid).ok_or(Sw::EXEC_ERROR)?;
-    let mut staged = [0u8; 1 + DEK_FILE_SIZE];
-    let n = match fs.read_key(stage, &mut staged) {
-        Some(n) => n.min(staged.len()),
+    let mut staged = Secret::<[u8; 1 + DEK_FILE_SIZE]>::zeroed();
+    let n = match fs.read_key(stage, staged.expose_mut()) {
+        Some(n) => n.min(1 + DEK_FILE_SIZE),
         None => return Err(Sw::EXEC_ERROR),
     };
-    if !staged_is_for(&staged[..n], fid) {
-        staged.zeroize();
+    if !staged_is_for(staged.expose().get(..n).ok_or(Sw::EXEC_ERROR)?, fid) {
+        staged.wipe();
         return Err(Sw::EXEC_ERROR);
     }
     let opened = dev
-        .decrypt_with_aad(key, &staged[2..n], PinKdf::V2, out)
+        .decrypt_with_aad(
+            key,
+            staged.expose().get(2..n).ok_or(Sw::EXEC_ERROR)?,
+            PinKdf::V2,
+            out.expose_mut(),
+        )
         .is_ok();
-    let commit = if opened {
-        fs.put_key(fid, Sealed::wrap(&staged[1..n]))
-            .map_err(|_| Sw::MEMORY_FAILURE)
-    } else {
-        Err(Sw::EXEC_ERROR)
+    // The copy the commit below supersedes is rooted in a PIN the owner has
+    // replaced; the same reasoning as `migrate_pin_kbase`'s re-arm applies, and so
+    // do its order and its gate — ahead of the write, and the write only if it landed.
+    let rearmed = rsk_fs::request_rescrub(fs);
+    let commit = match &rearmed {
+        Err(_) => Err(Sw::MEMORY_FAILURE),
+        Ok(rearmed) if opened => fs
+            .put_key_over(
+                fid,
+                Sealed::wrap(staged.expose().get(1..n).ok_or(Sw::EXEC_ERROR)?),
+                Some(rearmed),
+            )
+            .map_err(|_| Sw::MEMORY_FAILURE),
+        Ok(_) => Err(Sw::EXEC_ERROR),
     };
-    staged.zeroize();
+    staged.wipe();
     if let Err(sw) = commit {
         // `decrypt_with_aad` writes the plaintext before it checks the tag, and
         // on this path it may have *succeeded* — so an error return can leave the
         // real DEK in the caller's buffer, which no caller of `load_dek` expects
         // to have to scrub.
-        out.zeroize();
+        out.wipe();
         return Err(sw);
     }
-    let _ = fs.delete_key(stage);
-    // The copy just superseded is rooted in a PIN the owner has replaced; the
-    // same reasoning as `migrate_pin_kbase`'s re-arm applies.
-    rsk_fs::request_rescrub(fs);
+    let _ = fs.delete_key_over(stage, rearmed.as_ref().ok());
     Ok(())
 }
 
 /// Seal `dek` under `pin` into `dek_fid`'s staging slot, ahead of the verifier
 /// write that makes `pin` the one a host presents. Returns the session key the
-/// caller keeps, exactly as [`rewrap_dek`] does — a caller stages, writes the
+/// caller keeps, as [`rewrap_dek`] does, and the re-arm its verifier and commit
+/// writes take — a caller stages, writes the
 /// verifier, then [`commit_staged_dek`]s, and a power cut at any point leaves a
 /// state [`load_dek`] can finish. **Validate the new PIN before calling this**:
 /// staging first would leave an orphan record behind a refused value.
@@ -448,44 +553,64 @@ fn stage_dek<S: Storage>(
     dek_fid: KeyFid,
     pin: &[u8],
     dek: &[u8; DEK_SIZE],
-) -> Result<[u8; 32], Sw> {
+) -> Result<(Secret<[u8; 32]>, Rearmed), Sw> {
     let stage = stage_fid(dek_fid).ok_or(Sw::EXEC_ERROR)?;
+    // The ONLY re-arm on `change_pin`, both `reset_retry` arms and `put_reset_code`'s
+    // set arm: each verifies one reference and re-keys ANOTHER its `check_pin` never
+    // migrated. It sits here, at the FIRST append of the stage/verifier/commit
+    // sequence, rather than at the commit that ends it — every one of those three is
+    // its own append, so a re-arm at the end is one a reset can take while the
+    // superseded copies stand. Make it conditional and all four open silently.
+    let rearmed = rsk_fs::request_rescrub(fs).map_err(|_| Sw::MEMORY_FAILURE)?;
     let session = dev.pin_derive_session(pin);
-    let mut rec = [0u8; 1 + DEK_FILE_SIZE];
-    rec[0] = dek_fid.get() as u8;
-    rec[1] = DEK_FORMAT_V3;
+    let mut rec = Secret::<[u8; 1 + DEK_FILE_SIZE]>::zeroed();
+    rec.expose_mut()[0] = (dek_fid.get() & 0xff) as u8;
+    rec.expose_mut()[1] = DEK_FORMAT_V3;
     let mut nonce = [0u8; 12];
     rng.fill(&mut nonce);
-    let r = match dev.encrypt_with_aad(&session, dek, PinKdf::V2, &nonce, &mut rec[2..]) {
+    let r = match dev.encrypt_with_aad(
+        session.expose(),
+        dek,
+        PinKdf::V2,
+        &nonce,
+        &mut rec.expose_mut()[2..],
+    ) {
         Ok(_) => fs
-            .put_key(stage, Sealed::wrap(&rec))
+            .put_key_over(stage, Sealed::wrap(rec.expose()), Some(&rearmed))
             .map_err(|_| Sw::MEMORY_FAILURE),
         Err(_) => Err(Sw::EXEC_ERROR),
     };
-    rec.zeroize();
-    r.map(|()| session)
+    rec.wipe();
+    r.map(|()| (session, rearmed))
 }
 
 /// Move the staged copy onto its target and retire the stage. Called after the
 /// verifier write; a power cut before it leaves the work for [`load_dek`].
-fn commit_staged_dek<S: Storage>(fs: &mut Fs<S>, dek_fid: KeyFid) -> Result<(), Sw> {
+fn commit_staged_dek<S: Storage>(
+    fs: &mut Fs<S>,
+    dek_fid: KeyFid,
+    rearmed: &Rearmed,
+) -> Result<(), Sw> {
     let stage = stage_fid(dek_fid).ok_or(Sw::EXEC_ERROR)?;
-    let mut staged = [0u8; 1 + DEK_FILE_SIZE];
-    let n = match fs.read_key(stage, &mut staged) {
-        Some(n) => n.min(staged.len()),
+    let mut staged = Secret::<[u8; 1 + DEK_FILE_SIZE]>::zeroed();
+    let n = match fs.read_key(stage, staged.expose_mut()) {
+        Some(n) => n.min(1 + DEK_FILE_SIZE),
         None => return Err(Sw::EXEC_ERROR),
     };
-    if !staged_is_for(&staged[..n], dek_fid) {
-        staged.zeroize();
+    if !staged_is_for(staged.expose().get(..n).ok_or(Sw::EXEC_ERROR)?, dek_fid) {
+        staged.wipe();
         return Err(Sw::EXEC_ERROR);
     }
     let r = fs
-        .put_key(dek_fid, Sealed::wrap(&staged[1..n]))
+        .put_key_over(
+            dek_fid,
+            Sealed::wrap(staged.expose().get(1..n).ok_or(Sw::EXEC_ERROR)?),
+            Some(rearmed),
+        )
         .map_err(|_| Sw::MEMORY_FAILURE);
-    staged.zeroize();
+    staged.wipe();
     r?;
-    let _ = fs.delete_key(stage);
-    rsk_fs::request_rescrub(fs);
+    let _ = fs.delete_key_over(stage, Some(rearmed));
     Ok(())
 }
 
@@ -493,6 +618,97 @@ fn commit_staged_dek<S: Storage>(fs: &mut Fs<S>, dek_fid: KeyFid) -> Result<(), 
 /// PW verifiers at `0x1000 | mode` (`EF_PW1`/`EF_RC`/`EF_PW3`).
 fn pw_fid(p2: u8) -> u16 {
     0x1000 | p2 as u16
+}
+
+/// Make `new` the reference value of PW1 or PW3, re-sealing that PIN's DEK copy
+/// under it and giving the counter its retries back. `dek` is the plaintext a
+/// prior [`load_dek`] produced, so a caller re-seeding BOTH references opens the
+/// DEK once — the two copies hold the same key. Returns the session key `new`
+/// now derives, for a caller keeping its access status ([`Session::adopt_reseeded`]).
+///
+/// The authority is the caller's: unlike [`change_pin`] this compares no old
+/// value, so it may only be reached from a path that has already established one
+/// ([`crate::kdf::put_kdf`] runs under PW3). Stage / verifier / commit and their
+/// tear behaviour are [`stage_dek`]'s.
+pub(crate) fn reseed_pin<S: Storage>(
+    dev: &Device,
+    fs: &mut Fs<S>,
+    rng: &mut dyn Rng,
+    fid: u16,
+    new: &[u8],
+    dek: &[u8; DEK_SIZE],
+) -> Result<Secret<[u8; 32]>, Sw> {
+    let dek_fid = match fid {
+        EF_PW1 => EF_DEK_PW1,
+        EF_PW3 => EF_DEK_PW3,
+        _ => return Err(Sw::EXEC_ERROR),
+    };
+    check_pin_len(fid, new.len())?;
+    let (session, rearmed) = stage_dek(dev, fs, rng, dek_fid, new, dek)?;
+    put_verifier(dev, fs, fid, new, Some(&rearmed))?;
+    commit_staged_dek(fs, dek_fid, &rearmed)?;
+    pin_reset_retries(fs, fid, true)?;
+    Ok(session)
+}
+
+/// Deactivate the resetting code: drop its verifier, the DEK copy sealed under
+/// it, its STAGE slot and its retry budget — the four together are what RESET
+/// RETRY P1=0 walks in through, so an `Ok` over a survivor revokes a credential
+/// only on paper. The stage is the one a reader forgets: a torn or refused PUT
+/// DATA 0xD3 leaves it holding the whole DEK under the code being revoked, and
+/// nothing else retires it — `load_dek`'s retirement needs an `sess.has_rc` that
+/// needs the EF_RC this function has just deleted, and the at-rest lap cannot
+/// touch it because it is LIVE rather than superseded.
+/// `init`'s repair pass reaches the FACTORY reset code alone, so nothing else on
+/// the card clears a set one.
+///
+/// The third is not a delete, and folding its other two failures into `6581` is
+/// deliberate: `set_pin_retry_counter`'s REFERENCE_NOT_FOUND would name
+/// EF_PW_PRIV, a record neither caller ever mentions. Neither is reachable
+/// anyway — every writer preserves the record's length or puts back the default, so it
+/// cannot shorten past the RC index. The half of that a test can hold is in
+/// `pin_tests.rs`.
+pub(crate) fn clear_reset_code<S: Storage>(fs: &mut Fs<S>, sess: &mut Session) -> Result<(), Sw> {
+    // Ahead of everything below because it holds on every exit, the refused re-arm
+    // included: the session must not keep a reset code answered for here.
+    sess.has_rc = false;
+    // Re-arm the one-shot at-rest lap (rsk-fs `EF_HARDENED`): EF_RC migrates only
+    // through its own verify, so both records tombstoned below can still be keyed
+    // under the pre-OTP arm — and clearing the code does not rotate the DEK. Ahead
+    // of the tombstones, which are appends of their own, and gating them: a reset
+    // between them and a trailing re-arm would leave the marker standing over both.
+    let rearmed = rsk_fs::request_rescrub(fs).map_err(|_| Sw::MEMORY_FAILURE)?;
+    let verifier = fs.delete_over(EF_RC, Some(&rearmed)).is_ok();
+    let dek = fs.delete_key_over(EF_DEK_RC, Some(&rearmed)).is_ok();
+    let staged = fs.delete_key_over(EF_DEK_STAGE_RC, Some(&rearmed)).is_ok();
+    let counter = set_pin_retry_counter(fs, EF_RC, 0).is_ok();
+    if verifier && dek && staged && counter {
+        Ok(())
+    } else {
+        Err(Sw::MEMORY_FAILURE)
+    }
+}
+
+/// VERIFY (INS 0x20) with P1 = FF: drop a password's security status. It needs no
+/// key, so the dispatcher runs it before the fused one is read: a status stays
+/// droppable while that key does not read past the latch.
+pub fn logout(sess: &mut Session, p2: u8, data: &[u8]) -> Sw {
+    if !data.is_empty() {
+        return Sw::WRONG_DATA;
+    }
+    // §7.2.2 defines P2 = 81 / 82 / 83 and nothing else, so an undefined one
+    // names a password reference that does not exist and there is nothing to
+    // reset. Falling through to OK reported success for a security-status
+    // reset that never happened — and the SAME undefined P2 on the P1=00 path
+    // below already answered 6B00, so the one command disagreed with itself.
+    // A YubiKey 5.7.4 answers 6B00 to every undefined P2 here, measured.
+    match p2 {
+        PW1_MODE81 => sess.has_pw1 = false,
+        PW1_MODE82 => sess.has_pw2 = false,
+        PW3_MODE83 => sess.has_pw3 = false,
+        _ => return Sw::WRONG_P1P2,
+    }
+    Sw::OK
 }
 
 /// VERIFY (INS 0x20).
@@ -506,22 +722,7 @@ pub fn verify<S: Storage>(
     data: &[u8],
 ) -> Sw {
     if p1 == 0xFF {
-        if !data.is_empty() {
-            return Sw::WRONG_DATA;
-        }
-        // §7.2.2 defines P2 = 81 / 82 / 83 and nothing else, so an undefined one
-        // names a password reference that does not exist and there is nothing to
-        // reset. Falling through to OK reported success for a security-status
-        // reset that never happened — and the SAME undefined P2 on the P1=00 path
-        // below already answered 6B00, so the one command disagreed with itself.
-        // A YubiKey 5.7.4 answers 6B00 to every undefined P2 here, measured.
-        match p2 {
-            PW1_MODE81 => sess.has_pw1 = false,
-            PW1_MODE82 => sess.has_pw2 = false,
-            PW3_MODE83 => sess.has_pw3 = false,
-            _ => return Sw::WRONG_P1P2,
-        }
-        return Sw::OK;
+        return logout(sess, p2, data);
     }
     // Enumerate the three defined modes, the way `change_pin` already does. The
     // bit filter `(p2 & 0x60) != 0` let 64 values through, and `pw_fid` turns each
@@ -555,7 +756,11 @@ pub fn verify<S: Storage>(
     let mut pw = [0u8; 8];
     let pn = fs.read(EF_PW_PRIV, &mut pw).unwrap_or(0);
     let idx = pw_retry_idx(fid);
-    let retries = if idx < pn { pw[idx] } else { 0 };
+    let retries = if idx < pn {
+        pw.get(idx).copied().unwrap_or(0)
+    } else {
+        0
+    };
     let authed = (p2 == PW1_MODE81 && sess.has_pw1)
         || (p2 == PW1_MODE82 && sess.has_pw2)
         || (p2 == PW3_MODE83 && sess.has_pw3);
@@ -619,12 +824,13 @@ pub(crate) fn put_verifier<S: Storage>(
     fs: &mut Fs<S>,
     fid: u16,
     pin: &[u8],
+    rearmed: Option<&Rearmed>,
 ) -> Result<(), Sw> {
     // A zero-length verifier is unrecoverable: check_pin's `rec[0] != 0` shape test
-    // short-circuits before pin_wrong_retry, so the reference can neither be
+    // short-circuits before spend_pin_retry, so the reference can neither be
     // verified nor blocked, and terminate.rs' escape hatch is refused forever.
     check_pin_len(fid, pin.len())?;
-    store_verifier(dev, fs, fid, pin)
+    store_verifier(dev, fs, fid, pin, rearmed)
 }
 
 /// Store the verifier record without the length check — for re-storing a reference
@@ -635,13 +841,16 @@ fn store_verifier<S: Storage>(
     fs: &mut Fs<S>,
     fid: u16,
     pin: &[u8],
+    rearmed: Option<&Rearmed>,
 ) -> Result<(), Sw> {
-    let mut rec = [0u8; 34];
-    rec[0] = pin.len() as u8;
-    rec[1] = PIN_FORMAT_V1;
-    rec[2..].copy_from_slice(&dev.pin_derive_verifier(pin));
-    let r = fs.put(fid, &rec).map_err(|_| Sw::MEMORY_FAILURE);
-    rec.zeroize();
+    let mut rec = Secret::<[u8; 34]>::zeroed();
+    rec.expose_mut()[0] = u8::try_from(pin.len()).map_err(|_| Sw::WRONG_DATA)?;
+    rec.expose_mut()[1] = PIN_FORMAT_V1;
+    rec.expose_mut()[2..].copy_from_slice(dev.pin_derive_verifier(pin).expose());
+    let r = fs
+        .put_over(fid, rec.expose(), rearmed)
+        .map_err(|_| Sw::MEMORY_FAILURE);
+    rec.wipe();
     r
 }
 
@@ -654,18 +863,25 @@ fn rewrap_dek<S: Storage>(
     dek_fid: KeyFid,
     pin: &[u8],
     dek: &[u8; DEK_SIZE],
-) -> Result<[u8; 32], Sw> {
+    rearmed: &Rearmed,
+) -> Result<Secret<[u8; 32]>, Sw> {
     let session = dev.pin_derive_session(pin);
-    let mut def = [0u8; DEK_FILE_SIZE];
-    def[0] = DEK_FORMAT_V3;
+    let mut def = Secret::<[u8; DEK_FILE_SIZE]>::zeroed();
+    def.expose_mut()[0] = DEK_FORMAT_V3;
     let mut nonce = [0u8; 12];
     rng.fill(&mut nonce);
-    dev.encrypt_with_aad(&session, dek, PinKdf::V2, &nonce, &mut def[1..])
-        .map_err(|_| Sw::EXEC_ERROR)?;
+    dev.encrypt_with_aad(
+        session.expose(),
+        dek,
+        PinKdf::V2,
+        &nonce,
+        &mut def.expose_mut()[1..],
+    )
+    .map_err(|_| Sw::EXEC_ERROR)?;
     let r = fs
-        .put_key(dek_fid, Sealed::wrap(&def))
+        .put_key_over(dek_fid, Sealed::wrap(def.expose()), Some(rearmed))
         .map_err(|_| Sw::MEMORY_FAILURE);
-    def.zeroize();
+    def.wipe();
     r.map(|()| session)
 }
 
@@ -696,17 +912,22 @@ pub fn change_pin<S: Storage>(
         _ => return Sw::REFERENCE_NOT_FOUND,
     };
     if old_len > data.len() {
-        return Sw::WRONG_LENGTH;
+        if offered_len_impossible(fs, fid, data.len()) {
+            return Sw::WRONG_LENGTH;
+        }
+        return check_pin(dev, fs, sess, rng, fid, p2, data);
     }
-    let sw = check_pin(dev, fs, sess, rng, fid, p2, &data[..old_len]);
+    let Some((old_pin, new_pin)) = data.split_at_checked(old_len) else {
+        return Sw::WRONG_LENGTH;
+    };
+    let sw = check_pin(dev, fs, sess, rng, fid, p2, old_pin);
     if !sw.is_ok() {
         return sw;
     }
-    let mut dek = [0u8; DEK_SIZE];
+    let mut dek = Secret::<[u8; DEK_SIZE]>::zeroed();
     if let Err(sw) = load_dek(dev, fs, sess, &mut dek) {
         return sw;
     }
-    let new_pin = &data[old_len..];
     // Stage, verifier, commit — see `stage_dek`. Ordering alone cannot fix this:
     // whichever record lands first, the tear leaves the other one describing a
     // different PIN, and the PIN that is missing is the one nobody holds any more.
@@ -721,16 +942,16 @@ pub fn change_pin<S: Storage>(
         // it, and staging is exactly that. Otherwise a refused PIN leaves an
         // orphan stage behind, which is a live record nothing ever retires.
         check_pin_len(fid, new_pin.len())?;
-        let session = stage_dek(dev, fs, rng, dek_fid, new_pin, &dek)?;
-        put_verifier(dev, fs, fid, new_pin)?;
-        commit_staged_dek(fs, dek_fid)?;
+        let (session, rearmed) = stage_dek(dev, fs, rng, dek_fid, new_pin, dek.expose())?;
+        put_verifier(dev, fs, fid, new_pin, Some(&rearmed))?;
+        commit_staged_dek(fs, dek_fid, &rearmed)?;
         match p2 {
-            PW1_MODE81 => sess.session_pw1 = session,
-            _ => sess.session_pw3 = session,
+            PW1_MODE81 => sess.session_pw1.copy_from_slice(session.expose()),
+            _ => sess.session_pw3.copy_from_slice(session.expose()),
         }
         Ok(())
     })();
-    dek.zeroize();
+    dek.wipe();
     match result {
         Ok(()) => Sw::OK,
         Err(sw) => sw,
@@ -740,6 +961,7 @@ pub fn change_pin<S: Storage>(
 /// RESET RETRY COUNTER (INS 0x2C): reset PW1 to a new value, either via the
 /// resetting code (P1=0x00) or via a verified admin PIN (P1=0x02). Both re-seal
 /// the DEK under the new PW1 and reset its retry counter.
+/// Refines `RSKeyRetryLattice!BudgetRisesOnlyWithItsSecret` — SEC-LAT-003.
 pub fn reset_retry<S: Storage>(
     dev: &Device,
     fs: &mut Fs<S>,
@@ -763,7 +985,10 @@ pub fn reset_retry<S: Storage>(
         if data.len() <= rc_len {
             return Sw::WRONG_LENGTH;
         }
-        let sw = check_pin(dev, fs, sess, rng, EF_RC, p2, &data[..rc_len]);
+        let Some((reset_code, new_pin)) = data.split_at_checked(rc_len) else {
+            return Sw::WRONG_LENGTH;
+        };
+        let sw = check_pin(dev, fs, sess, rng, EF_RC, p2, reset_code);
         if !sw.is_ok() {
             return sw;
         }
@@ -772,21 +997,21 @@ pub fn reset_retry<S: Storage>(
         sess.has_pw2 = false;
         sess.has_pw3 = false;
         sess.has_rc = true;
-        sess.session_rc = dev.pin_derive_session(&data[..rc_len]);
-        let new_pin = &data[rc_len..];
-        let mut dek = [0u8; DEK_SIZE];
+        sess.session_rc
+            .copy_from_slice(dev.pin_derive_session(reset_code).expose());
+        let mut dek = Secret::<[u8; DEK_SIZE]>::zeroed();
         if let Err(sw) = load_dek(dev, fs, sess, &mut dek) {
             return sw;
         }
         let result = (|| {
             check_pin_len(EF_PW1, new_pin.len())?;
-            let session = stage_dek(dev, fs, rng, EF_DEK_PW1, new_pin, &dek)?;
-            put_verifier(dev, fs, EF_PW1, new_pin)?;
-            commit_staged_dek(fs, EF_DEK_PW1)?;
-            sess.session_pw1 = session;
+            let (session, rearmed) = stage_dek(dev, fs, rng, EF_DEK_PW1, new_pin, dek.expose())?;
+            put_verifier(dev, fs, EF_PW1, new_pin, Some(&rearmed))?;
+            commit_staged_dek(fs, EF_DEK_PW1, &rearmed)?;
+            sess.session_pw1.copy_from_slice(session.expose());
             pin_reset_retries(fs, EF_PW1, true)
         })();
-        dek.zeroize();
+        dek.wipe();
         return match result {
             Ok(()) => Sw::OK,
             Err(sw) => sw,
@@ -799,19 +1024,19 @@ pub fn reset_retry<S: Storage>(
         return Sw::CONDITIONS_NOT_SATISFIED;
     }
     let new_pin = data;
-    let mut dek = [0u8; DEK_SIZE];
+    let mut dek = Secret::<[u8; DEK_SIZE]>::zeroed();
     if let Err(sw) = load_dek(dev, fs, sess, &mut dek) {
         return sw;
     }
     let result = (|| {
         check_pin_len(EF_PW1, new_pin.len())?;
-        let session = stage_dek(dev, fs, rng, EF_DEK_PW1, new_pin, &dek)?;
-        put_verifier(dev, fs, EF_PW1, new_pin)?;
-        commit_staged_dek(fs, EF_DEK_PW1)?;
-        sess.session_pw1 = session;
+        let (session, rearmed) = stage_dek(dev, fs, rng, EF_DEK_PW1, new_pin, dek.expose())?;
+        put_verifier(dev, fs, EF_PW1, new_pin, Some(&rearmed))?;
+        commit_staged_dek(fs, EF_DEK_PW1, &rearmed)?;
+        sess.session_pw1.copy_from_slice(session.expose());
         pin_reset_retries(fs, EF_PW1, true)
     })();
-    dek.zeroize();
+    dek.wipe();
     match result {
         Ok(()) => Sw::OK,
         Err(sw) => sw,
@@ -834,14 +1059,13 @@ pub fn put_reset_code<S: Storage>(
         return Sw::SECURITY_STATUS_NOT_SATISFIED;
     }
     if data.is_empty() {
-        let _ = fs.delete(EF_RC);
-        let _ = fs.delete_key(EF_DEK_RC);
-        let _ = set_pin_retry_counter(fs, EF_RC, 0);
-        sess.has_rc = false;
-        return Sw::OK;
+        return match clear_reset_code(fs, sess) {
+            Ok(()) => Sw::OK,
+            Err(sw) => sw,
+        };
     }
     sess.has_rc = false;
-    let mut dek = [0u8; DEK_SIZE];
+    let mut dek = Secret::<[u8; DEK_SIZE]>::zeroed();
     if let Err(sw) = load_dek(dev, fs, sess, &mut dek) {
         return sw;
     }
@@ -850,15 +1074,15 @@ pub fn put_reset_code<S: Storage>(
         // DATA's data field, and a YubiKey 5.7.4 answers `6A80` there (3/3, at 1,
         // 5, 6, 7 and 128) where CHANGE and RESET RETRY both answer `6985`.
         check_pin_len(EF_RC, data.len()).map_err(|_| Sw::WRONG_DATA)?;
-        stage_dek(dev, fs, rng, EF_DEK_RC, data, &dek)?;
-        put_verifier(dev, fs, EF_RC, data)?;
-        commit_staged_dek(fs, EF_DEK_RC)?;
+        let (_, rearmed) = stage_dek(dev, fs, rng, EF_DEK_RC, data, dek.expose())?;
+        put_verifier(dev, fs, EF_RC, data, Some(&rearmed))?;
+        commit_staged_dek(fs, EF_DEK_RC, &rearmed)?;
         // Activate the resetting code: it ships deactivated (counter 0), so
         // enable its retry counter now that a real RC exists.
         pin_reset_retries(fs, EF_RC, true)?;
         Ok::<(), Sw>(())
     })();
-    dek.zeroize();
+    dek.wipe();
     match result {
         Ok(()) => Sw::OK,
         Err(sw) => sw,
@@ -866,5 +1090,17 @@ pub fn put_reset_code<S: Storage>(
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::indexing_slicing,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::cast_possible_truncation,
+    reason = "a test's fixture is its own bound, and a panic is its failure report"
+)]
 #[path = "pin_tests.rs"]
 mod tests;
+
+#[cfg(kani)]
+#[path = "pin_kani.rs"]
+mod proofs;

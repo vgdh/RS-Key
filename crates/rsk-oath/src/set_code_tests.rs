@@ -9,6 +9,9 @@
 
 use super::*;
 
+#[path = "stored_damage_tests.rs"]
+mod damage;
+
 fn fixture() -> (Fs<RamStorage>, RefCell<CountRng>) {
     (new_fs(), RefCell::new(CountRng(7)))
 }
@@ -17,7 +20,12 @@ const PROOF_CHAL: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
 
 /// SET CODE with `secret` as the key material, proving knowledge of it over
 /// `chal` the way ykman does: `75` = `HMAC(secret, 74)`.
-fn set_code_over(app: &mut OathApplet, fs: &mut Fs<RamStorage>, secret: &[u8], chal: &[u8]) -> Sw {
+fn set_code_over<S: Storage>(
+    app: &mut OathApplet,
+    fs: &mut Fs<S>,
+    secret: &[u8],
+    chal: &[u8],
+) -> Sw {
     let mut key = vec![ALG_HMAC_SHA1];
     key.extend_from_slice(secret);
     let mut d = tlv(TAG_KEY, &key);
@@ -27,7 +35,7 @@ fn set_code_over(app: &mut OathApplet, fs: &mut Fs<RamStorage>, secret: &[u8], c
 }
 
 /// SET CODE over the 8-byte challenge every host sends.
-fn set_code(app: &mut OathApplet, fs: &mut Fs<RamStorage>, secret: &[u8]) -> Sw {
+fn set_code<S: Storage>(app: &mut OathApplet, fs: &mut Fs<S>, secret: &[u8]) -> Sw {
     set_code_over(app, fs, secret, &PROOF_CHAL)
 }
 
@@ -275,6 +283,7 @@ fn a_code_an_older_build_stored_still_opens_the_applet() {
         serial_hash: &[0x22; 32],
         serial_id: &SERIAL,
         otp_key: None,
+        latched: false,
     };
     let secret = [0x5Au8; OATH_CODE_MAX - 1];
     let mut stored = vec![ALG_HMAC_SHA1];
@@ -288,4 +297,459 @@ fn a_code_an_older_build_stored_still_opens_the_applet() {
     ));
     assert!(code_installed(&mut app, &mut fs));
     assert_eq!(validate(&mut app, &mut fs, &secret), Sw::OK);
+}
+
+// The two below were derived by co-refutation (`scripts/comutate.py`), which
+// re-injects each model mutant into the Rust and demands a red slice. Three of
+// this file's rules came back GREEN under the injection: the removal gate and
+// both directions of a refused VALIDATE were held by the model alone.
+
+#[test]
+fn a_deselect_drops_the_validate_unlock() {
+    // `RSKeyAppletSeams!NoStatusOutsideItsSelection` — SEC-SEAM-001 at the code
+    // level. The model catches an applet that keeps its status across a
+    // deselect (`BugSelectKeepsOtherApplet`); emptying this applet's `deselect`
+    // was killed by no test, so a second application selected in between would
+    // have inherited an unlocked store.
+    let (mut fs, rng) = fixture();
+    let touch = RefCell::new(AlwaysConfirm);
+    let mut app = OathApplet::new(SERIAL, [0x22; 32], None, &rng, &touch);
+    let secret = [0xABu8; 20];
+    assert_eq!(set_code(&mut app, &mut fs, &secret), Sw::OK);
+    assert_eq!(validate(&mut app, &mut fs, &secret), Sw::OK);
+    assert_eq!(
+        run(&mut app, &mut fs, &apdu(INS_LIST, 0, 0, &[])).0,
+        Sw::OK,
+        "the unlock must hold inside its own selection"
+    );
+    Applet::deselect(&mut app, &mut fs);
+    assert_eq!(
+        run(&mut app, &mut fs, &apdu(INS_LIST, 0, 0, &[])).0,
+        Sw::SECURITY_STATUS_NOT_SATISFIED,
+        "the unlock must not outlive the selection that earned it"
+    );
+}
+
+#[test]
+fn the_removal_is_behind_the_same_gate_as_the_install() {
+    // `RSKeyAppletSeams!AccessCodeRemovalNeedsTheCode` — SEC-SEAM-006, at the
+    // code level. `73 00` is the card's one spelling of "remove the access
+    // code", so the gate above it is the whole distance between a stranger with
+    // a reader and a store unlocked for good. The model was blind to this for
+    // two revisions (its exemption fired exactly on the state the removal
+    // creates); the Rust half was asserted by nobody at all.
+    let (mut fs, rng) = fixture();
+    let touch = RefCell::new(AlwaysConfirm);
+    let mut app = OathApplet::new(SERIAL, [0x22; 32], None, &rng, &touch);
+    assert_eq!(set_code(&mut app, &mut fs, &[0xAB; 20]), Sw::OK);
+    // A SELECT leaves the applet locked, which is the state the removal must
+    // not escape — and `code_installed` asserts the gate and the challenge agree.
+    assert!(code_installed(&mut app, &mut fs));
+    assert_eq!(
+        run(
+            &mut app,
+            &mut fs,
+            &apdu(INS_SET_CODE, 0, 0, &tlv(TAG_KEY, &[]))
+        )
+        .0,
+        Sw::SECURITY_STATUS_NOT_SATISFIED,
+    );
+    assert!(
+        code_installed(&mut app, &mut fs),
+        "an unvalidated `73 00` removed the access code",
+    );
+}
+
+#[test]
+fn a_refused_validate_neither_grants_nor_drops_the_unlock() {
+    // `RSKeyAppletSeams!ExemptRefusalPreservesStatus` — SEC-SEAM-005, both
+    // directions. VALIDATE is exempt from the refusal rule its siblings follow,
+    // and exempt cuts both ways: a wrong proof may not unlock a locked applet,
+    // and may not lock an unlocked one either. A MAC challenge-response has no
+    // retry counter for a refusal to protect, so dropping the standing unlock
+    // would cost availability and buy nothing. E62 pins the word; this is the
+    // state behind it.
+    let (mut fs, rng) = fixture();
+    let touch = RefCell::new(AlwaysConfirm);
+    let mut app = OathApplet::new(SERIAL, [0x22; 32], None, &rng, &touch);
+    let secret = [0xABu8; 20];
+    assert_eq!(set_code(&mut app, &mut fs, &secret), Sw::OK);
+
+    // One SELECT for the whole test: every new SELECT rotates the challenge AND
+    // re-locks, so a second one would erase the standing unlock this measures.
+    let chal = card_challenge(&mut app, &mut fs);
+    let good = hmac_sha1(&secret, &chal);
+    let mut wrong = good;
+    wrong[0] ^= 0xFF;
+    let list =
+        |app: &mut OathApplet, fs: &mut Fs<RamStorage>| run(app, fs, &apdu(INS_LIST, 0, 0, &[])).0;
+
+    assert_eq!(validate_proof(&mut app, &mut fs, &wrong), Sw::WRONG_DATA);
+    assert_eq!(
+        list(&mut app, &mut fs),
+        Sw::SECURITY_STATUS_NOT_SATISFIED,
+        "a refused VALIDATE unlocked the applet",
+    );
+
+    assert_eq!(validate_proof(&mut app, &mut fs, &good), Sw::OK);
+    assert_eq!(list(&mut app, &mut fs), Sw::OK);
+    assert_eq!(validate_proof(&mut app, &mut fs, &wrong), Sw::WRONG_DATA);
+    assert_eq!(
+        list(&mut app, &mut fs),
+        Sw::OK,
+        "a refused VALIDATE dropped the standing unlock",
+    );
+}
+
+/// SET CODE keeps `EF_OTP_PIN` (a code any host could set once deleted it, and the
+/// password safe with it), and re-arms the at-rest lap before its seal: the code
+/// it supersedes can still be keyed under the pre-OTP arm a boot did not move.
+#[test]
+fn set_code_keeps_the_otp_pin_and_re_arms_the_lap_before_its_seal() {
+    let (mut fs, medium) = new_cut_fs();
+    let rng = RefCell::new(CountRng(7));
+    let touch = RefCell::new(AlwaysConfirm);
+
+    // Pre-burn: SET PIN stores v1 under the NO-OTP (chip-serial) kbase.
+    {
+        let mut app = OathApplet::new(SERIAL, [0x22; 32], None, &rng, &touch);
+        assert_eq!(
+            run(
+                &mut app,
+                &mut fs,
+                &apdu(INS_SET_PIN, 0, 0, &tlv(TAG_PASSWORD, b"1234"))
+            )
+            .0,
+            Sw::OK
+        );
+    }
+    let nootp = Device {
+        serial_hash: &[0x22; 32],
+        serial_id: &SERIAL,
+        otp_key: None,
+        latched: false,
+    };
+    let mut rec = [0u8; OTP_PIN_REC_V1];
+    assert_eq!(fs.read(EF_OTP_PIN, &mut rec), Some(OTP_PIN_REC_V1));
+    assert_eq!(
+        &rec[2..],
+        &nootp.pin_derive_verifier(b"1234").expose()[..],
+        "fixture: the PIN on the card is chip-serial-rooted",
+    );
+
+    // The OTP build, and the lap has already run.
+    let mut app = OathApplet::new(
+        SERIAL,
+        [0x22; 32],
+        Some(rsk_crypto::FusedKey::open(test_mkek)),
+        &rng,
+        &touch,
+    );
+    select(&mut app, &mut fs);
+    fs.put(rsk_fs::EF_HARDENED, &[1]).unwrap();
+    assert!(
+        fs.has_data(rsk_fs::EF_HARDENED),
+        "fixture: the lap has latched"
+    );
+
+    medium.clear_ops();
+    assert_eq!(set_code(&mut app, &mut fs, &[0xABu8; 20]), Sw::OK);
+    let mut kept = [0u8; OTP_PIN_REC_V1];
+    assert_eq!(fs.read(EF_OTP_PIN, &mut kept), Some(OTP_PIN_REC_V1));
+    assert_eq!(kept, rec, "SET CODE touched the OTP PIN");
+    medium.assert_re_armed_before(EF_OATH_CODE.get(), |_| false, "SET CODE (the seal)");
+    assert!(
+        !fs.has_data(rsk_fs::EF_HARDENED),
+        "SET CODE superseded a code record and must re-arm the at-rest lap",
+    );
+}
+
+/// The re-arm's own refusal, on the one OATH command that INSTALLS an
+/// authorization. A medium that refuses `remove(EF_HARDENED)` and serves every
+/// other mutation once reached `6581` with the access code already sealed: a lock
+/// the host was told had failed. The gate leads the seal, so a refused re-arm
+/// writes nothing and the card is the one the caller started with.
+#[test]
+fn a_set_code_whose_re_arm_the_medium_refuses_installs_no_code() {
+    let (stuck, medium) = RemoveStuck::new();
+    let mut fs = Fs::new(stuck);
+    fs.scan();
+    let rng = RefCell::new(CountRng(7));
+    let touch = RefCell::new(AlwaysConfirm);
+
+    // Pre-burn: SET PIN stores v1 under the NO-OTP (chip-serial) kbase — the copy
+    // SET CODE's tombstone would supersede, which is why it owes the re-arm.
+    {
+        let mut app = OathApplet::new(SERIAL, [0x22; 32], None, &rng, &touch);
+        assert_eq!(
+            run(
+                &mut app,
+                &mut fs,
+                &apdu(INS_SET_PIN, 0, 0, &tlv(TAG_PASSWORD, b"1234"))
+            )
+            .0,
+            Sw::OK
+        );
+    }
+    assert!(fs.has_data(EF_OTP_PIN), "fixture: the OTP PIN is set");
+
+    // The OTP build, unlocked (no code yet), and the lap has already run.
+    let mut app = OathApplet::new(
+        SERIAL,
+        [0x22; 32],
+        Some(rsk_crypto::FusedKey::open(test_mkek)),
+        &rng,
+        &touch,
+    );
+    select(&mut app, &mut fs);
+    fs.put(rsk_fs::EF_HARDENED, &[1]).unwrap();
+    assert!(
+        fs.has_data(rsk_fs::EF_HARDENED),
+        "fixture: the lap has latched"
+    );
+    medium.refuse(Some(rsk_fs::EF_HARDENED));
+
+    let sw = set_code(&mut app, &mut fs, &[0xABu8; 20]);
+    assert!(
+        medium.live(rsk_fs::EF_HARDENED),
+        "fixture: the medium really refused, so the marker is still on it"
+    );
+    assert!(
+        !fs.has_key(EF_OATH_CODE),
+        "the re-arm was refused, so nothing may be written — the access code is \
+         installed under a refusal: a lock the owner now has to open",
+    );
+    assert_eq!(
+        sw,
+        Sw::MEMORY_FAILURE,
+        "the lap will not run and the command must say so"
+    );
+    assert!(
+        fs.has_data(EF_OTP_PIN),
+        "the refusal leaves the standing PIN in force"
+    );
+
+    // The control, and not a no-op: clear the fault and the same SET CODE seals
+    // the code, keeps the PIN and clears the marker.
+    medium.refuse(None);
+    assert_eq!(set_code(&mut app, &mut fs, &[0xABu8; 20]), Sw::OK);
+    assert!(fs.has_key(EF_OATH_CODE), "the control installed the code");
+    assert!(fs.has_data(EF_OTP_PIN), "the control kept the OTP PIN");
+    assert!(
+        !fs.has_data(rsk_fs::EF_HARDENED),
+        "the control re-armed the lap"
+    );
+}
+
+/// The undeclared half of moving the gate above the seal: the early return also
+/// stands above `self.validated = false`, so a refused re-arm no longer locks the
+/// session down. That is the right half to keep — the command wrote NOTHING, so it
+/// must leave the card as it found it, and the lock-down exists to revoke the
+/// second unlock path SET CODE creates, which a refused re-arm never created. The
+/// status word is unchanged either way, so only this pins it.
+#[test]
+fn a_refused_re_arm_leaves_the_session_exactly_as_it_found_it() {
+    let (stuck, medium) = RemoveStuck::new();
+    let mut fs = Fs::new(stuck);
+    fs.scan();
+    let rng = RefCell::new(CountRng(7));
+    let touch = RefCell::new(AlwaysConfirm);
+    let mut app = OathApplet::new(
+        SERIAL,
+        [0x22; 32],
+        Some(rsk_crypto::FusedKey::open(test_mkek)),
+        &rng,
+        &touch,
+    );
+    assert_eq!(set_code(&mut app, &mut fs, &[0xCDu8; 20]), Sw::OK);
+    let (_, sel) = select(&mut app, &mut fs);
+    let chal = find_tag(&sel, TAG_CHALLENGE as u16).unwrap().to_vec();
+    let mut d = tlv(TAG_RESPONSE, &hmac_sha1(&[0xCDu8; 20], &chal));
+    d.extend(tlv(TAG_CHALLENGE, &[9u8; 8]));
+    assert_eq!(
+        run(&mut app, &mut fs, &apdu(INS_VALIDATE, 0, 0, &d)).0,
+        Sw::OK
+    );
+    assert_eq!(
+        run(&mut app, &mut fs, &apdu(INS_LIST, 0, 0, &[])).0,
+        Sw::OK,
+        "fixture: the standing code was presented, so the session is open"
+    );
+
+    fs.put(rsk_fs::EF_HARDENED, &[1]).unwrap();
+    medium.refuse(Some(rsk_fs::EF_HARDENED));
+    let sw = set_code(&mut app, &mut fs, &[0xABu8; 20]);
+    assert_eq!(
+        run(&mut app, &mut fs, &apdu(INS_LIST, 0, 0, &[])).0,
+        Sw::OK,
+        "the refused SET CODE wrote nothing, so it must not revoke an unlock the \
+         caller had already earned with the code that is still the standing one",
+    );
+    assert_eq!(sw, Sw::MEMORY_FAILURE);
+    assert!(
+        fs.has_data(rsk_fs::EF_HARDENED),
+        "fixture: the marker stands"
+    );
+
+    // The control on the same medium, fault cleared: the command lands and the
+    // lock-down DOES happen, so the assertion above is about the refused arm and
+    // not about a session this applet never locks.
+    medium.refuse(None);
+    assert_eq!(set_code(&mut app, &mut fs, &[0xABu8; 20]), Sw::OK);
+    assert_eq!(
+        run(&mut app, &mut fs, &apdu(INS_LIST, 0, 0, &[])).0,
+        Sw::SECURITY_STATUS_NOT_SATISFIED,
+        "a SET CODE that landed must lock the session it just re-keyed",
+    );
+}
+
+/// A code-less applet with an OTP PIN guarding the password safe. Setting a code
+/// needs no credential there (nor on a YubiKey), and it deleted that PIN: any host
+/// set its own code, VALIDATEd with it and read every stored password.
+#[test]
+fn a_host_that_sets_a_code_does_not_open_the_password_safe() {
+    let (mut fs, rng) = fixture();
+    let touch = RefCell::new(AlwaysConfirm);
+    let mut app = OathApplet::new(SERIAL, [0x22; 32], None, &rng, &touch);
+    select(&mut app, &mut fs);
+    let mut cred = put_data(b"bank", 0x21, 6, SECRET_SHA1, false, None);
+    cred.extend(tlv(TAG_PWS_PASSWORD, b"s3cr3t"));
+    assert_eq!(
+        run(&mut app, &mut fs, &apdu(INS_PUT, 0, 0, &cred)).0,
+        Sw::OK
+    );
+    assert_eq!(
+        run(
+            &mut app,
+            &mut fs,
+            &apdu(INS_SET_PIN, 0, 0, &tlv(TAG_PASSWORD, b"1234"))
+        )
+        .0,
+        Sw::OK
+    );
+
+    // Another host, on a new connection: no PIN, a code of its own.
+    let mut app = OathApplet::new(SERIAL, [0x22; 32], None, &rng, &touch);
+    select(&mut app, &mut fs);
+    assert_eq!(set_code(&mut app, &mut fs, &[0xABu8; 20]), Sw::OK);
+    assert_eq!(validate(&mut app, &mut fs, &[0xABu8; 20]), Sw::OK);
+    let get = apdu(INS_GET_CREDENTIAL, 0, 0, &tlv(TAG_NAME, b"bank"));
+    assert_eq!(
+        run(&mut app, &mut fs, &get).0,
+        Sw::SECURITY_STATUS_NOT_SATISFIED,
+        "a code the host set itself read the password safe"
+    );
+    assert!(
+        fs.has_data(EF_OTP_PIN),
+        "the owner's PIN is still the safe's lock"
+    );
+}
+
+/// On a coded applet the code opens the applet and the PIN the password safe: a
+/// right PIN keeps the unlock VALIDATE gave and adds the safe, opens nothing
+/// without it, and a wrong one drops both, as a failed CHANGE does.
+#[test]
+fn the_otp_pin_opens_a_coded_applets_safe_and_never_the_applet() {
+    let (mut fs, rng) = fixture();
+    let touch = RefCell::new(AlwaysConfirm);
+    let mut app = OathApplet::new(SERIAL, [0x22; 32], None, &rng, &touch);
+    select(&mut app, &mut fs);
+    let mut cred = put_data(b"bank", 0x21, 6, SECRET_SHA1, false, None);
+    cred.extend(tlv(TAG_PWS_PASSWORD, b"s3cr3t"));
+    assert_eq!(
+        run(&mut app, &mut fs, &apdu(INS_PUT, 0, 0, &cred)).0,
+        Sw::OK
+    );
+    assert_eq!(
+        run(
+            &mut app,
+            &mut fs,
+            &apdu(INS_SET_PIN, 0, 0, &tlv(TAG_PASSWORD, b"1234"))
+        )
+        .0,
+        Sw::OK
+    );
+    assert_eq!(set_code(&mut app, &mut fs, &[0xABu8; 20]), Sw::OK);
+    let pin = |app: &mut OathApplet, fs: &mut Fs<RamStorage>, pw: &[u8]| {
+        run(app, fs, &apdu(INS_VERIFY_PIN, 0, 0, &tlv(TAG_PASSWORD, pw))).0
+    };
+    let list =
+        |app: &mut OathApplet, fs: &mut Fs<RamStorage>| run(app, fs, &apdu(INS_LIST, 0, 0, &[])).0;
+    let get = apdu(INS_GET_CREDENTIAL, 0, 0, &tlv(TAG_NAME, b"bank"));
+
+    let mut app = OathApplet::new(SERIAL, [0x22; 32], None, &rng, &touch);
+    select(&mut app, &mut fs);
+    assert_eq!(pin(&mut app, &mut fs, b"1234"), Sw::OK);
+    assert_eq!(
+        list(&mut app, &mut fs),
+        Sw::SECURITY_STATUS_NOT_SATISFIED,
+        "the PIN alone opened a coded applet"
+    );
+    assert_eq!(validate(&mut app, &mut fs, &[0xABu8; 20]), Sw::OK);
+    assert_eq!(pin(&mut app, &mut fs, b"1234"), Sw::OK);
+    assert_eq!(
+        list(&mut app, &mut fs),
+        Sw::OK,
+        "the right PIN dropped VALIDATE's unlock"
+    );
+    assert_eq!(run(&mut app, &mut fs, &get).0, Sw::OK);
+    assert_ne!(pin(&mut app, &mut fs, b"0000"), Sw::OK);
+    assert_eq!(list(&mut app, &mut fs), Sw::SECURITY_STATUS_NOT_SATISFIED);
+    assert_eq!(
+        run(&mut app, &mut fs, &get).0,
+        Sw::SECURITY_STATUS_NOT_SATISFIED
+    );
+}
+
+#[test]
+fn a_refused_code_write_after_rearming_keeps_the_standing_code() {
+    let (mut fs, medium) = new_cut_fs();
+    let rng = RefCell::new(CountRng(7));
+    let touch = RefCell::new(AlwaysConfirm);
+    let mut app = OathApplet::new(SERIAL, [0x22; 32], None, &rng, &touch);
+    let old = [0xCD; 20];
+    let new = [0xAB; 20];
+    assert_eq!(set_code(&mut app, &mut fs, &old), Sw::OK);
+    let (_, selected) = select(&mut app, &mut fs);
+    let challenge = find_tag(&selected, TAG_CHALLENGE as u16).unwrap();
+    let proof = [
+        tlv(TAG_RESPONSE, &hmac_sha1(&old, challenge)),
+        tlv(TAG_CHALLENGE, &[9; 8]),
+    ]
+    .concat();
+    assert_eq!(
+        run(&mut app, &mut fs, &apdu(INS_VALIDATE, 0, 0, &proof)).0,
+        Sw::OK
+    );
+    fs.put(rsk_fs::EF_HARDENED, &[1]).unwrap();
+    let original = medium.value(EF_OATH_CODE.get());
+    medium.arm(1);
+    assert_eq!(set_code(&mut app, &mut fs, &new), Sw::MEMORY_FAILURE);
+    medium.arm(u32::MAX);
+    assert!(
+        !fs.has_data(rsk_fs::EF_HARDENED),
+        "the re-arm must have landed"
+    );
+    assert_eq!(medium.value(EF_OATH_CODE.get()), original);
+    assert!(
+        app.validated,
+        "a refused code write revoked the standing session"
+    );
+    assert_eq!(run(&mut app, &mut fs, &apdu(INS_LIST, 0, 0, &[])).0, Sw::OK);
+    let mut fresh = OathApplet::new(SERIAL, [0x22; 32], None, &rng, &touch);
+    let (_, selected) = select(&mut fresh, &mut fs);
+    let challenge = find_tag(&selected, TAG_CHALLENGE as u16).unwrap();
+    for (secret, expected) in [(&new, Sw::WRONG_DATA), (&old, Sw::OK)] {
+        let proof = [
+            tlv(TAG_RESPONSE, &hmac_sha1(secret, challenge)),
+            tlv(TAG_CHALLENGE, &[9; 8]),
+        ]
+        .concat();
+        assert_eq!(
+            run(&mut fresh, &mut fs, &apdu(INS_VALIDATE, 0, 0, &proof)).0,
+            expected
+        );
+    }
+    assert_eq!(set_code(&mut fresh, &mut fs, &new), Sw::OK);
+    assert!(!fresh.validated);
 }

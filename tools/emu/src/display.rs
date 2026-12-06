@@ -5,7 +5,7 @@
 //!
 //! [`rsk_display`] holds the flow — which screen is shown when, and what a tap on
 //! it does — generic over the panel and the touch controller. The firmware fills
-//! those in with an ST7789 and a CST328; here they are an SDL2 window and a mouse.
+//! those in with an ST7789 and a touch controller; here they are an SDL2 window and a mouse.
 //! Nothing in between is re-implemented: the pixels come from the same
 //! `rsk_ui::render` the board runs, and a click enters the flow through the same
 //! `TouchPad::read` a finger does.
@@ -91,6 +91,16 @@ impl DrawTarget for Panel {
 
     fn clear(&mut self, color: Rgb565) -> Result<(), Self::Error> {
         self.0.borrow_mut().clear(color)
+    }
+}
+
+impl rsk_ui::scene::FrameTarget for Panel {
+    fn damage_key(&self) -> rsk_ui::scene::DamageKey {
+        [0x0123_4567_89AB_CDEF, 0xFEDC_BA98_7654_3210]
+    }
+
+    fn present_scene(&mut self, scene: &rsk_ui::scene::Scene) -> bool {
+        scene.replay(self).is_ok()
     }
 }
 
@@ -243,11 +253,18 @@ impl rsk_display::TouchPad for Touch {
 /// `every_display_hook_is_accounted_for` refuses a hook in neither column; it is
 /// this list's only reader, so the list is gated to a test build.
 #[cfg(test)]
-const DEFAULTED_HOOKS: &[(&str, &str)] = &[(
-    "secure_boot_enabled",
-    "read from OTP; there are no fuses here, and `false` is what a device without \
-     secure boot reports",
-)];
+const DEFAULTED_HOOKS: &[(&str, &str)] = &[
+    (
+        "secure_boot_enabled",
+        "read from OTP; there are no fuses here, and `false` is what a device without \
+         secure boot reports",
+    ),
+    (
+        "sweep_dead_stack",
+        "zeroes the board's own stack below a returned panel flow (firmware/src/sweep.rs); \
+         a flow here runs on a host thread, whose stack is not device memory",
+    ),
+];
 
 /// The board verbs, for a board that is a window.
 ///
@@ -261,10 +278,9 @@ pub struct EmuDisplayHooks {
     wake: Rc<Cell<bool>>,
     led: Cell<u8>,
     timeout_ms: Cell<u32>,
-    reboot: Cell<bool>,
-    /// The local-PIN event and the attach clock, both shared with the worker half
-    /// — a board reaches the same two through `crate::handler` and
-    /// `crate::usb_attach`.
+    /// The local-PIN event, the attach clock and the reboot queue, all shared with the
+    /// worker half — a board reaches the same three through `crate::handler`,
+    /// `crate::usb_attach` and `crate::vendor`.
     links: PanelLinks,
     /// Host requests the device thread has not picked up. A modal holds the single
     /// executor, so this is the only way the flow can learn one is waiting.
@@ -293,7 +309,6 @@ impl EmuDisplayHooks {
             wake,
             led: Cell::default(),
             timeout_ms: Cell::new(30_000),
-            reboot: Cell::new(false),
             links: PanelLinks::default(),
             queued,
             repaint,
@@ -301,12 +316,23 @@ impl EmuDisplayHooks {
         }
     }
 
-    /// The two cells the worker half shares with the panel. Read from here rather
+    /// The cells the worker half shares with the panel. Read from here rather
     /// than passed in beside the panel, so the two ends cannot be handed different
     /// ones — a pair that does not match is the defect this seam exists to prevent,
     /// and it fails nothing.
     pub fn links(&self) -> PanelLinks {
         self.links.clone()
+    }
+}
+
+/// Hands the applet-tier randomness seam ([`rsk_sdk::Rng`]) to `rsk-rsa`, which
+/// declares its own identical one two tiers down — the same bridge `firmware`'s
+/// `core1::SdkRng` is.
+struct EmuRsaRng<'a>(&'a mut dyn rsk_sdk::Rng);
+
+impl rsk_rsa::Rng for EmuRsaRng<'_> {
+    fn fill(&mut self, buf: &mut [u8]) {
+        self.0.fill(buf);
     }
 }
 
@@ -349,17 +375,21 @@ impl rsk_display::Hooks for EmuDisplayHooks {
                 && since.elapsed()
                     >= embassy_time::Duration::from_millis(rsk_display::UI_YIELD_FLOOR_MS))
     }
-    fn request_reboot(&mut self, _bootsel: bool) {
-        self.reboot.set(true);
+    /// Queued for the device thread, which takes it after a waiting job or on an idle pass.
+    fn request_reboot(&mut self, bootsel: bool) {
+        self.links.reboot.set(Some(bootsel));
     }
     fn reboot_pending(&self) -> bool {
-        self.reboot.get()
+        self.links.reboot.get().is_some()
+    }
+    fn note_local_piv_changed(&mut self) {
+        self.links.local_piv.set(true);
     }
     fn note_local_pin_changed(&mut self) {
         self.links.local_pin.set(true);
     }
-    /// Both events mean the same thing to the worker — end the RAM
-    /// `pinUvAuthToken` before the next CBOR command — so they share one flag, as
+    /// Both events mean the same thing to the worker — end the RAM `pinUvAuthToken`
+    /// before either transport's next FIDO command — so they share one flag, as
     /// `firmware/src/display.rs` maps them to one signal.
     fn note_local_pin_failed(&mut self) {
         self.links.local_pin.set(true);
@@ -398,11 +428,14 @@ impl rsk_display::Hooks for EmuDisplayHooks {
     fn rsa_search_progress(
         &mut self,
         nbits: usize,
-        rng: &mut dyn rsk_openpgp::Rng,
+        rng: &mut dyn rsk_sdk::Rng,
         on_tick: &mut dyn FnMut(),
-    ) -> Option<Box<rsk_openpgp::keys::RsaPrivateKey>> {
-        let mut keygen = rsk_openpgp::keys::RsaKeygen::new(nbits);
-        let mut sieve = rsk_rsa_asm::IncrementalSieve::new();
+    ) -> Option<Box<rsk_rsa::RsaKey>> {
+        // `rsk-rsa` declares its own `Rng`: it is an algorithm crate two tiers
+        // below the applet seam and may not reach up for `rsk_sdk::Rng`.
+        let rng = &mut EmuRsaRng(rng);
+        let mut keygen = rsk_rsa::RsaKeygen::new(nbits);
+        let mut sieve = rsk_rsa::IncrementalSieve::new();
         (self.repaint)();
         let mut shown = std::time::Instant::now();
         let found = loop {
@@ -412,9 +445,9 @@ impl rsk_display::Hooks for EmuDisplayHooks {
                 shown = std::time::Instant::now();
             }
             match keygen.step(&mut sieve, rng) {
-                rsk_openpgp::keys::RsaStep::Done(key) => break Some(key),
-                rsk_openpgp::keys::RsaStep::Failed => break None,
-                rsk_openpgp::keys::RsaStep::More => {}
+                rsk_rsa::RsaStep::Done(key) => break Some(key),
+                rsk_rsa::RsaStep::Failed => break None,
+                rsk_rsa::RsaStep::More => {}
             }
         };
         // The window still holds the last accepted candidate — a prime of the key
