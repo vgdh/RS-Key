@@ -238,7 +238,9 @@ jobs:
             echo "no firmware assets assembled; refusing to publish an empty release" >&2
             exit 1
           fi
-          sha256sum ./*.uf2 > SHA256SUMS
+          # Bare names: `./x.uf2` in a published manifest breaks `sha256sum -c`
+          # for anyone who downloaded the assets into a directory.
+          sha256sum -- *.uf2 > SHA256SUMS
           cat SHA256SUMS
           echo "count=$count" >> "$GITHUB_OUTPUT"
 
