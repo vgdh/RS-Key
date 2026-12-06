@@ -13,6 +13,9 @@ version source that arrives with a sync — then creates the tag `v<x.y.z>` and
 publishes the images `ci` just built.
 
 - One release per version. A sync that carries no new version publishes nothing.
+- A sync that touches no firmware input still runs `ci` to a successful finish
+  with zero images; the publisher then skips with a warning rather than
+  failing, and the version stays unreleased until a build exists.
 - `force` (manual dispatch) rebuilds an existing release in place: same tag,
   assets replaced.
 - Assets: `rs-key-<tag>-<variant>.uf2` for every flavor in `ci.yml` except the
