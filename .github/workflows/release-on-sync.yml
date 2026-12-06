@@ -1,0 +1,340 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 RS-Key contributors
+
+# Fork-local release publisher — automatic when an upstream release is synced.
+#
+# The flow this implements:
+#   upstream cuts a release (adds the newest `## [x.y.z]` section to CHANGELOG.md)
+#   -> you sync/merge it into this fork's `main`
+#   -> `ci.yml` builds every flavor, including this fork's extra `yubikey` row
+#   -> when that ci run finishes, THIS workflow publishes those images as a
+#      GitHub Release `v<x.y.z>-fork.<n>`, with upstream's changelog section as
+#      the release body.
+#
+# It makes NO provenance, reproducibility or signature claim: the assets are the
+# CI images as built, not upstream's attested release. For anything you flash on a
+# device you care about, build locally or take upstream's signed release.
+#
+# Why `workflow_run` and not `push`: ci over 27 flavor rows takes hours on shared
+# runners, so a publisher triggered by the push would have to poll for artifacts
+# and would usually time out. `workflow_run` fires exactly when ci finishes, with
+# the artifacts already complete and `workflow_run.id` naming the run to read.
+#
+# Why the tag is created through the API rather than pushed: a pushed tag re-fires
+# `ci`, `pages`, `emulator` and upstream's SLSA `release.yml` (145 minutes, then
+# 422 because the release exists). Creating the ref emits no push event, so a
+# release here costs exactly one build.
+#
+# The version comes from CHANGELOG.md at the built commit, because tags are not
+# synced with the branch: GitHub's "Sync fork" fast-forwards `main` only.
+
+name: release-on-sync
+
+on:
+  workflow_run:
+    workflows: ["ci"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "publish this existing v* tag (manual path; bypasses the sync gate)"
+        required: false
+      sha:
+        description: "commit to publish (default: the ci run's commit)"
+        required: false
+      run_id:
+        description: "ci run to take the firmware artifacts from (default: the triggering run)"
+        required: false
+      force:
+        description: "publish even if this version already has a release in this fork"
+        required: false
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: release-on-sync-${{ github.event.workflow_run.head_sha || inputs.sha || inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    # Automatic path: only a SUCCEEDED ci run may produce a release. Manual path
+    # has no workflow_run payload, so the comparison is guarded by event_name.
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write # create the tag, the release and its assets
+      actions: read # read and download the ci run's artifacts
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      EVENT_NAME: ${{ github.event_name }}
+      INPUT_TAG: ${{ inputs.tag }}
+      INPUT_SHA: ${{ inputs.sha }}
+      INPUT_RUN: ${{ inputs.run_id }}
+      FORCE: ${{ inputs.force }}
+      EVENT_SHA: ${{ github.event.workflow_run.head_sha }}
+      EVENT_RUN: ${{ github.event.workflow_run.id }}
+    steps:
+      - name: resolve the commit and the ci run
+        id: target
+        run: |
+          sha="${INPUT_SHA:-$EVENT_SHA}"
+          run="${INPUT_RUN:-$EVENT_RUN}"
+
+          # Manual tag path: resolve the tag to the commit it points at. Same
+          # controls as upstream's release gate — an annotated tag points at a tag
+          # object, not the commit, and the commit must be on main.
+          if [ -n "$INPUT_TAG" ]; then
+            ref=$(gh api "repos/$REPO/git/ref/tags/$INPUT_TAG")
+            sha=$(printf '%s' "$ref" | jq -r '.object.sha')
+            type=$(printf '%s' "$ref" | jq -r '.object.type')
+            if [ "$type" = tag ]; then
+              sha=$(gh api "repos/$REPO/git/tags/$sha" | jq -r '.object.sha')
+            fi
+            status=$(gh api "repos/$REPO/compare/$sha...main" --jq '.status')
+            case "$status" in
+              ahead|identical) ;;
+              *) echo "refusing: $INPUT_TAG ($sha) is not on main (compare: $status)" >&2; exit 1 ;;
+            esac
+            echo "$INPUT_TAG -> $sha (on main)"
+          fi
+
+          if [ -z "$sha" ]; then
+            echo "no commit given and no workflow_run payload; pass sha or tag" >&2
+            exit 1
+          fi
+
+          # A tag pushed right after the commit can arrive while ci is still
+          # building: wait for the build instead of failing the release.
+          if [ -z "$run" ]; then
+            for attempt in $(seq 1 40); do
+              runs=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$sha&per_page=100")
+              ok=$(printf '%s' "$runs" | jq -r '[.workflow_runs[]
+                | select(.event == "push" and .status == "completed" and .conclusion == "success")]
+                | sort_by(.run_started_at) | last | .id // empty')
+              if [ -n "$ok" ]; then run=$ok; echo "using ci run $run"; break; fi
+              pending=$(printf '%s' "$runs" | jq -r '[.workflow_runs[] | select(.status != "completed")] | length')
+              if [ "$pending" -eq 0 ]; then
+                echo "no successful ci run for $sha: nothing was built for this commit." >&2
+                echo "ci skips the firmware matrix when a push touches no firmware input" >&2
+                echo "(scripts/ci-scope.sh treats *.md and docs/ as docs-only)." >&2
+                exit 1
+              fi
+              echo "ci is still running for $sha ($pending in flight); waiting (${attempt}/40)"
+              sleep 60
+            done
+          fi
+
+          if [ -z "$run" ]; then
+            echo "ci did not finish for $sha in time; re-run this workflow once it has." >&2
+            exit 1
+          fi
+
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
+      - name: decide the version and the tag
+        id: decide
+        run: |
+          sha="${{ steps.target.outputs.sha }}"
+
+          # Manual path with an explicit tag: publish exactly what was asked for.
+          if [ -n "$INPUT_TAG" ]; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+            echo "tag=$INPUT_TAG" >> "$GITHUB_OUTPUT"
+            echo "explicit tag $INPUT_TAG (sync gate bypassed)"
+            exit 0
+          fi
+
+          # CHANGELOG.md is >1 MB, past the contents API's inline limit, so it is
+          # read as a blob: tree -> blob sha -> raw blob.
+          blob=$(gh api "repos/$REPO/git/trees/$sha?recursive=1" \
+            --jq '[.tree[] | select(.path == "CHANGELOG.md")][0].sha')
+          if [ -z "$blob" ] || [ "$blob" = null ]; then
+            echo "::warning::no CHANGELOG.md at $sha"
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          gh api "repos/$REPO/git/blobs/$blob" -H 'Accept: application/vnd.github.raw' > CHANGELOG.md
+
+          # Newest versioned section: `[Unreleased]` is skipped because it has no
+          # semver, and the first `## [x.y.z]` heading is by definition the most
+          # recent release.
+          ver=$(awk '/^## \[[0-9]+\.[0-9]+\.[0-9]+\]/ {
+              match($0, /\[[0-9]+\.[0-9]+\.[0-9]+\]/)
+              print substr($0, RSTART + 1, RLENGTH - 2)
+              exit
+            }' CHANGELOG.md)
+          if [ -z "$ver" ]; then
+            echo "::warning::no ## [x.y.z] section in CHANGELOG.md at $sha; nothing to release"
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # One release per version unless forced: a sync that brings no new
+          # version (a docs merge, a merge of upstream work in progress) must not
+          # manufacture another release for a version already shipped here.
+          prefix="v$ver-fork."
+          refs=$(gh api "repos/$REPO/git/matching-refs/tags/$prefix" 2>/dev/null || echo '[]')
+          max=0
+          while IFS= read -r ref; do
+            [ -n "$ref" ] || continue
+            # Quoted: an unquoted $prefix in ${..} is a glob, and a version with
+            # dots would match more than the literal prefix.
+            n=${ref#"refs/tags/$prefix"}
+            case "$n" in *[!0-9]*) continue ;; esac
+            [ "$n" -gt "$max" ] && max=$n
+          done < <(printf '%s' "$refs" | jq -r '.[]?.ref // empty')
+
+          if [ "$max" -gt 0 ] && [ "$FORCE" != true ]; then
+            echo "version $ver is already released as ${prefix}${max}; not publishing again"
+            echo "re-dispatch with force=true for another build of the same version" >&2
+            { echo "publish=false"; echo "existing=${prefix}${max}"; } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          tag="${prefix}$((max + 1))"
+          { echo "publish=true"; echo "tag=$tag"; echo "ver=$ver"; } >> "$GITHUB_OUTPUT"
+          echo "$sha -> $tag (newest CHANGELOG version $ver)"
+
+      - name: download the firmware artifacts
+        if: steps.decide.outputs.publish == 'true'
+        run: |
+          mkdir -p raw dist
+          gh run download "${{ steps.target.outputs.run }}" --repo "$REPO" \
+            --pattern 'firmware-*' --dir raw
+          echo "artifacts downloaded: $(find raw -mindepth 1 -maxdepth 1 | wc -l)"
+
+      - name: assemble release assets
+        id: assets
+        if: steps.decide.outputs.publish == 'true'
+        run: |
+          TAG="${{ steps.decide.outputs.tag }}"
+          shopt -s nullglob
+          for dir in raw/*/; do
+            # Artifact names are firmware-<variant>-<sha40>; the variant itself may
+            # contain dashes (board-waveshare-touch-lcd, strong-pin-pqc), so only
+            # the last segment is stripped.
+            name=$(basename "$dir")
+            variant=${name#firmware-}
+            variant=${variant%-*}
+            # Upstream's hard rule: no-touch auto-confirms user presence and is
+            # test-only. A release must never carry one.
+            case "$variant" in
+              no-touch*)
+                echo "skipping $variant (no-touch: presence bypass, test-only)"
+                continue
+                ;;
+            esac
+            src="$dir/firmware-$variant.uf2"
+            if [ ! -f "$src" ]; then
+              echo "unexpected artifact layout in $name: no firmware-$variant.uf2" >&2
+              ls -l "$dir" >&2
+              exit 1
+            fi
+            cp "$src" "dist/rs-key-$TAG-$variant.uf2"
+          done
+          cd dist
+          count=$(find . -maxdepth 1 -name '*.uf2' | wc -l)
+          if [ "$count" -eq 0 ]; then
+            echo "no firmware assets assembled; refusing to publish an empty release" >&2
+            exit 1
+          fi
+          sha256sum ./*.uf2 > SHA256SUMS
+          cat SHA256SUMS
+          echo "count=$count" >> "$GITHUB_OUTPUT"
+
+      - name: write the release notes
+        if: steps.decide.outputs.publish == 'true'
+        run: |
+          TAG="${{ steps.decide.outputs.tag }}"
+          printf '%s\n' \
+            "Firmware images built by CI for commit \`${{ steps.target.outputs.sha }}\`" \
+            "(run [${{ steps.target.outputs.run }}](https://github.com/$REPO/actions/runs/${{ steps.target.outputs.run }}))," \
+            "packaged from this fork's \`ci.yml\` — which carries an extra \`yubikey\`" \
+            "flavor row (\`VIDPID=Yubikey5\`) on top of upstream's matrix." \
+            "" \
+            "**No provenance, reproducibility or signature claim.** These are the CI" \
+            "images as built, not upstream's attested release — build locally if you" \
+            "need that guarantee. \`SHA256SUMS\` is generated here." \
+            "" \
+            "| asset | bytes |" \
+            "| --- | --- |" > NOTES.md
+          bt='`'
+          ( cd dist && for f in ./*.uf2; do
+              printf '| %s%s%s | %s |\n' "$bt" "${f#./}" "$bt" "$(stat -c%s "$f")"
+            done ) >> NOTES.md
+
+          # The release body is upstream's own changelog section for this version,
+          # carried over so the release page says what changed. Capped well under
+          # GitHub's 125000-character body limit, cut on a line boundary.
+          ver="${{ steps.decide.outputs.ver }}"
+          if [ -n "$ver" ] && [ -f CHANGELOG.md ]; then
+            awk -v v="$ver" '
+              $0 ~ "^## \\[" v "\\]" { f = 1; print; next }
+              /^## \[/ { if (f) exit }
+              f { print }
+            ' CHANGELOG.md > section.md
+            if [ -s section.md ]; then
+              if [ "$(wc -c < section.md)" -gt 90000 ]; then
+                awk '{ if (n + length($0) + 1 > 90000) exit; n += length($0) + 1; print }' \
+                  section.md > section.short
+                printf '\n_Truncated to fit the release-body limit; the full section is in [CHANGELOG.md](https://github.com/%s/blob/%s/CHANGELOG.md)._\n' \
+                  "$REPO" "$TAG" >> section.short
+                mv section.short section.md
+              fi
+              printf '\n---\n\n' >> NOTES.md
+              cat section.md >> NOTES.md
+            fi
+          fi
+          cat NOTES.md
+
+      - name: create the tag
+        if: steps.decide.outputs.publish == 'true'
+        env:
+          TAG: ${{ steps.decide.outputs.tag }}
+          SHA: ${{ steps.target.outputs.sha }}
+        run: |
+          # API-created ref: no push event, so ci/pages/emulator and upstream's
+          # SLSA release.yml are not re-fired for this tag.
+          if gh api "repos/$REPO/git/ref/tags/$TAG" >/dev/null 2>&1; then
+            points=$(gh api "repos/$REPO/git/ref/tags/$TAG" --jq '.object.sha')
+            if [ "$points" != "$SHA" ]; then
+              echo "tag $TAG already exists and points at $points, not $SHA" >&2
+              exit 1
+            fi
+            echo "tag $TAG already exists at $SHA"
+          else
+            gh api -X POST "repos/$REPO/git/refs" -f "ref=refs/tags/$TAG" -f "sha=$SHA" >/dev/null
+            echo "created tag $TAG -> $SHA"
+          fi
+
+      - name: publish the release
+        if: steps.decide.outputs.publish == 'true'
+        env:
+          TAG: ${{ steps.decide.outputs.tag }}
+        run: |
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            echo "release $TAG exists; uploading (clobbering) its assets"
+            gh release upload "$TAG" dist/* --repo "$REPO" --clobber
+          else
+            gh release create "$TAG" --repo "$REPO" --verify-tag \
+              --title "RS-Key $TAG" --notes-file NOTES.md dist/*
+          fi
+
+      - name: summary
+        if: always()
+        run: |
+          {
+            echo "### release-on-sync"
+            echo "- commit: \`${{ steps.target.outputs.sha }}\`"
+            echo "- ci run: ${{ steps.target.outputs.run }}"
+            echo "- tag: \`${{ steps.decide.outputs.tag }}\`"
+            echo "- published: ${{ steps.decide.outputs.publish }}"
+            echo "- assets: ${{ steps.assets.outputs.count }}"
+            echo "- https://github.com/$REPO/releases/tag/${{ steps.decide.outputs.tag }}"
+          } >> "$GITHUB_STEP_SUMMARY"
