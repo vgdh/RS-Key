@@ -211,16 +211,33 @@ jobs:
           echo "$sha -> $tag (newest CHANGELOG version $ver)"
 
       - name: download the firmware artifacts
+        id: dl
         if: steps.decide.outputs.publish == 'true'
         run: |
+          # A push that touches no firmware input builds no images: ci still runs
+          # its docs/check jobs and still finishes successfully. There is nothing
+          # to publish then, and `gh run download` would fail the job over it.
+          run="${{ steps.target.outputs.run }}"
+          have=$(gh api "repos/$REPO/actions/runs/$run/artifacts" \
+            --jq '[.artifacts[] | select(.name | startswith("firmware-"))] | length')
+          if [ "$have" -eq 0 ]; then
+            echo "::warning::ci run $run produced no firmware-* artifacts (no firmware input changed); nothing to publish"
+            echo "count=0" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           mkdir -p raw dist
-          gh run download "${{ steps.target.outputs.run }}" --repo "$REPO" \
-            --pattern 'firmware-*' --dir raw
-          echo "artifacts downloaded: $(find raw -mindepth 1 -maxdepth 1 | wc -l)"
+          gh run download "$run" --repo "$REPO" --pattern 'firmware-*' --dir raw
+          got=$(find raw -mindepth 1 -maxdepth 1 | wc -l)
+          echo "artifacts downloaded: $got of $have"
+          if [ "$got" -ne "$have" ]; then
+            echo "downloaded $got of $have firmware artifacts" >&2
+            exit 1
+          fi
+          echo "count=$got" >> "$GITHUB_OUTPUT"
 
       - name: assemble release assets
         id: assets
-        if: steps.decide.outputs.publish == 'true'
+        if: steps.decide.outputs.publish == 'true' && steps.dl.outputs.count != '0'
         run: |
           TAG="${{ steps.decide.outputs.tag }}"
           shopt -s nullglob
@@ -260,7 +277,7 @@ jobs:
           echo "count=$count" >> "$GITHUB_OUTPUT"
 
       - name: write the release notes
-        if: steps.decide.outputs.publish == 'true'
+        if: steps.decide.outputs.publish == 'true' && steps.dl.outputs.count != '0'
         run: |
           TAG="${{ steps.decide.outputs.tag }}"
           printf '%s\n' \
@@ -307,7 +324,7 @@ jobs:
           cat NOTES.md
 
       - name: create the tag
-        if: steps.decide.outputs.publish == 'true'
+        if: steps.decide.outputs.publish == 'true' && steps.dl.outputs.count != '0'
         env:
           TAG: ${{ steps.decide.outputs.tag }}
           SHA: ${{ steps.target.outputs.sha }}
@@ -327,7 +344,7 @@ jobs:
           fi
 
       - name: publish the release
-        if: steps.decide.outputs.publish == 'true'
+        if: steps.decide.outputs.publish == 'true' && steps.dl.outputs.count != '0'
         env:
           TAG: ${{ steps.decide.outputs.tag }}
         run: |
